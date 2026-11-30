@@ -1,0 +1,270 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account, RBAC role, approval state, and private email PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "MEMBER"] },
+        "approved": { "type": "boolean" },
+        "totalScore": { "type": "number" },
+        "totalPossible": { "type": "number" },
+        "completedExams": { "type": "integer" },
+        "highestPercentage": { "type": "number" },
+        "averagePercentage": { "type": "number" },
+        "lastNotifReadAt": { "type": "string", "format": "date-time" },
+        "lastNotifClearedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "approved", "totalScore", "totalPossible", "completedExams", "highestPercentage", "averagePercentage", "createdAt", "updatedAt"]
+    },
+    "AdminInvite": {
+      "title": "AdminInvite",
+      "description": "Email allowlist entry for pre-assigned ADMIN privileges.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["ADMIN"] },
+        "active": { "type": "boolean" },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "role", "active", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public ranking entry with zero PII (no private email).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "MEMBER"] },
+        "approved": { "type": "boolean" },
+        "totalScore": { "type": "number" },
+        "totalPossible": { "type": "number" },
+        "weeklyScore": { "type": "number" },
+        "weeklyPossible": { "type": "number" },
+        "monthlyScore": { "type": "number" },
+        "monthlyPossible": { "type": "number" },
+        "weekKey": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "monthKey": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "completedExams": { "type": "integer" },
+        "highestPercentage": { "type": "number" },
+        "averagePercentage": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "approved", "totalScore", "totalPossible", "weeklyScore", "weeklyPossible", "monthlyScore", "monthlyPossible", "weekKey", "monthKey", "completedExams", "highestPercentage", "averagePercentage", "updatedAt"]
+    },
+    "VocabBatch": {
+      "title": "VocabBatch",
+      "description": "Weekly German-Bengali vocabulary batch container.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weekNumber": { "type": "integer" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "wordCount": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "weekNumber", "title", "wordCount", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "VocabularyWord": {
+      "title": "VocabularyWord",
+      "description": "German-Bengali vocabulary entry assigned to a weekly batch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "german": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "bengali": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "normalizedGerman": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weekNumber": { "type": "integer" },
+        "partOfSpeech": { "type": "string", "maxLength": 40 },
+        "exampleSentence": { "type": "string", "maxLength": 300 },
+        "exampleSentenceBn": { "type": "string", "maxLength": 360 },
+        "acceptedVariants": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "german", "bengali", "normalizedGerman", "batchId", "weekNumber", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ExamTypeConfig": {
+      "title": "ExamTypeConfig",
+      "description": "Global ON/OFF switch for each of the 6 independent exam modes.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["MCQ", "TRANSLATION", "SPELLING", "FILL_BLANKS", "MATCHING", "SENTENCE_MAKING"] },
+        "labelEn": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "labelDe": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "labelBn": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "enabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "labelEn", "labelDe", "labelBn", "enabled", "updatedBy", "updatedAt"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Timed examination definition with admin start lock and hashed answer verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 600 },
+        "instructions": { "type": "string", "maxLength": 1200 },
+        "examType": { "type": "string", "enum": ["MCQ", "TRANSLATION", "SPELLING", "FILL_BLANKS", "MATCHING", "SENTENCE_MAKING"] },
+        "batchIds": { "type": "array" },
+        "weekNumbers": { "type": "array" },
+        "durationMinutes": { "type": "integer" },
+        "totalMarks": { "type": "number" },
+        "questionCount": { "type": "integer" },
+        "maxAttempts": { "type": "integer" },
+        "published": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "allowAnswerReview": { "type": "boolean" },
+        "availableFrom": { "type": "string", "format": "date-time" },
+        "availableUntil": { "type": "string", "format": "date-time" },
+        "questions": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "examType", "batchIds", "weekNumbers", "durationMinutes", "totalMarks", "questionCount", "maxAttempts", "published", "enabled", "allowAnswerReview", "availableFrom", "availableUntil", "questions", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ExamSolution": {
+      "title": "ExamSolution",
+      "description": "Plaintext answer key unlocked only to admins or members who completed the exam when allowAnswerReview is true.",
+      "type": "object",
+      "properties": {
+        "examId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "answers": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["examId", "answers", "updatedAt"]
+    },
+    "ExamUserStatus": {
+      "title": "ExamUserStatus",
+      "description": "Tracks attempt count and completion status per user per exam.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "attemptsUsed": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "latestAttemptId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "examId", "uid", "attemptsUsed", "completed", "updatedAt"]
+    },
+    "ExamAttempt": {
+      "title": "ExamAttempt",
+      "description": "Timed user examination attempt with server-enforced deadline and terminal locking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "examType": { "type": "string", "enum": ["MCQ", "TRANSLATION", "SPELLING", "FILL_BLANKS", "MATCHING", "SENTENCE_MAKING"] },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "attemptNumber": { "type": "integer" },
+        "status": { "type": "string", "enum": ["RUNNING", "SUBMITTED", "AUTO_SUBMITTED", "PENDING_REVIEW", "GRADED"] },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "deadlineAt": { "type": "string", "format": "date-time" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "answers": { "type": "object" },
+        "questionScores": { "type": "object" },
+        "questionFeedback": { "type": "object" },
+        "aiDecisions": { "type": "object" },
+        "checkingMethods": { "type": "object" },
+        "answeredCount": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "obtainedMarks": { "type": "number" },
+        "totalMarks": { "type": "number" },
+        "percentage": { "type": "number" },
+        "adminFeedback": { "type": "string", "maxLength": 1000 },
+        "gradedBy": { "type": "string", "maxLength": 128 },
+        "gradedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "examId", "examTitle", "examType", "uid", "userName", "attemptNumber", "status", "startedAt", "deadlineAt", "answers", "questionScores", "questionFeedback", "answeredCount", "totalQuestions", "obtainedMarks", "totalMarks", "percentage", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "System or admin-published notification for members.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "type": { "type": "string", "enum": ["EXAM_ENABLED", "GRADE_PUBLISHED", "ADMIN_NOTICE", "SYSTEM"] },
+        "linkView": { "type": "string", "maxLength": 60 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "targetUid", "title", "message", "type", "createdBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles and RBAC roles."
+    },
+    "/adminInvites/{emailId}": {
+      "schema": { "$ref": "#/entities/AdminInvite" },
+      "description": "Allowlist of pre-assigned ADMIN emails."
+    },
+    "/leaderboard/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public leaderboard without private email PII."
+    },
+    "/vocabBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/VocabBatch" },
+      "description": "Weekly vocabulary batches."
+    },
+    "/vocabulary/{wordId}": {
+      "schema": { "$ref": "#/entities/VocabularyWord" },
+      "description": "German-Bengali vocabulary entries."
+    },
+    "/examTypeConfigs/{examType}": {
+      "schema": { "$ref": "#/entities/ExamTypeConfig" },
+      "description": "Global ON/OFF switches for the 6 exam modes."
+    },
+    "/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "Published/locked examination definitions."
+    },
+    "/exams/{examId}/solutions/data": {
+      "schema": { "$ref": "#/entities/ExamSolution" },
+      "description": "Protected plaintext answer keys for post-exam review."
+    },
+    "/examUserStatus/{statusId}": {
+      "schema": { "$ref": "#/entities/ExamUserStatus" },
+      "description": "Tracks user attempt counts and completion per exam."
+    },
+    "/examAttempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/ExamAttempt" },
+      "description": "Timed exam attempts and grading records."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "In-app notifications."
+    }
+  }
+}

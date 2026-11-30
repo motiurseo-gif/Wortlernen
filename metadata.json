@@ -1,0 +1,6 @@
+{
+  "name": "WortLernen (DeutschLab)",
+  "description": "German-Bengali Vocabulary Learning and Timed Examination Platform with Weekly Batches, Six Independent Exam Modes, Live Grading, and Leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
