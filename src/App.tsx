@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AttemptsHistory } from './components/AttemptsHistory';
 import { AdminConsole } from './components/AdminConsole';
 import { AuthScreen } from './components/AuthScreen';
@@ -13,11 +13,12 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { DataProvider, useData } from './contexts/DataContext';
 import { ThemeProvider } from './contexts/ThemeContext';
+import { submitAttemptWithDeadlineFallback } from './services/examAutoSubmitService';
 import { AppView, Exam, ExamAttempt } from './types';
 
 const AppWorkspace: React.FC = () => {
   const { firebaseUser, userProfile, authReady, needsVerification, isAdmin } = useAuth();
-  const { exams, myAttempts } = useData();
+  const { exams, myAttempts, vocabulary } = useData();
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [selectedExam, setSelectedExam] = useState<Exam | null>(null);
@@ -26,6 +27,87 @@ const AppWorkspace: React.FC = () => {
   const [activeRunner, setActiveRunner] = useState<{ examId: string; attemptId: string } | null>(
     null
   );
+  const [autoSubmitNotice, setAutoSubmitNotice] = useState<string | null>(null);
+
+  const autoSubmittedIdsRef = useRef<Set<string>>(new Set());
+
+  const vocabById = useMemo(() => new Map(vocabulary.map((w) => [w.id, w])), [vocabulary]);
+
+  const checkAndAutoSubmitBackgroundAttempts = useCallback(() => {
+    const now = Date.now();
+    const runningAttempts = myAttempts.filter((a) => a.status === 'RUNNING');
+
+    for (const attempt of runningAttempts) {
+      if (activeRunner && activeRunner.attemptId === attempt.id) continue;
+      if (autoSubmittedIdsRef.current.has(attempt.id)) continue;
+
+      const deadlineMs = attempt.deadlineAt?.toMillis?.() || 0;
+      if (!deadlineMs || deadlineMs > now) continue;
+
+      const exam = exams.find((e) => e.id === attempt.examId);
+      if (!exam) continue;
+
+      autoSubmittedIdsRef.current.add(attempt.id);
+      void submitAttemptWithDeadlineFallback({
+        attempt,
+        exam,
+        answers: attempt.answers || {},
+        vocabById,
+        isAutoSubmit: true,
+        expiredBeforeMount: now > deadlineMs + 30_000,
+      })
+        .then(() => {
+          setAutoSubmitNotice(
+            `নির্ধারিত সময় শেষ হওয়ায় "${exam.title}" পরীক্ষাটি স্বয়ংক্রিয়ভাবে সাবমিট হয়েছে।`
+          );
+        })
+        .catch((err) => {
+          console.error('Background exam auto-submit failed:', err);
+          autoSubmittedIdsRef.current.delete(attempt.id);
+        });
+    }
+  }, [activeRunner, exams, myAttempts, vocabById]);
+
+  useEffect(() => {
+    if (!firebaseUser || !userProfile?.approved) return;
+
+    checkAndAutoSubmitBackgroundAttempts();
+
+    const now = Date.now();
+    const upcomingDeadlines = myAttempts
+      .filter((a) => a.status === 'RUNNING' && (!activeRunner || activeRunner.attemptId !== a.id))
+      .map((a) => a.deadlineAt?.toMillis?.() || 0)
+      .filter((ms) => ms > now);
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (upcomingDeadlines.length > 0) {
+      const earliestDeadline = Math.min(...upcomingDeadlines);
+      const delayMs = Math.max(400, earliestDeadline - now + 500);
+      timer = setTimeout(() => {
+        checkAndAutoSubmitBackgroundAttempts();
+      }, delayMs);
+    }
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        checkAndAutoSubmitBackgroundAttempts();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleWake);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('focus', handleWake);
+    };
+  }, [
+    activeRunner,
+    checkAndAutoSubmitBackgroundAttempts,
+    firebaseUser,
+    myAttempts,
+    userProfile?.approved,
+  ]);
 
   // Sync URL hash or recover if activeRunner finished
   useEffect(() => {
@@ -63,6 +145,7 @@ const AppWorkspace: React.FC = () => {
   };
 
   const handleStartOrResume = (exam: Exam, attempt: ExamAttempt) => {
+    setAutoSubmitNotice(null);
     setActiveRunner({ examId: exam.id, attemptId: attempt.id });
   };
 
@@ -79,6 +162,30 @@ const AppWorkspace: React.FC = () => {
         setActiveView(view);
       }}
     >
+      {autoSubmitNotice && !runningExam && (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900 dark:border-amber-700/60 dark:bg-amber-900/25 dark:text-amber-200">
+          <span>{autoSubmitNotice}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAutoSubmitNotice(null);
+                setActiveView('attempts');
+              }}
+              className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
+            >
+              View Results
+            </button>
+            <button
+              type="button"
+              onClick={() => setAutoSubmitNotice(null)}
+              className="rounded-lg px-2 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-200/60 dark:text-amber-200 dark:hover:bg-amber-800/40"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       {runningExam && runningAttempt ? (
         <TimedExamRunner
           exam={runningExam}

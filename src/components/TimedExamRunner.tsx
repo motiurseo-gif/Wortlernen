@@ -1,25 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Clock, Lock, Send } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
+import { warmUpAiBackend } from '../services/aiGradingService';
 import {
-  AiExamGradeMode,
-  AiGradeRequestItem,
-  startBackgroundAiCheckForAttempt,
-  warmUpAiBackend,
-} from '../services/aiGradingService';
+  evaluateStep1And2ForQuestion,
+  hasNonEmptyAnswerValue as hasNonEmptyAnswer,
+  submitAttemptWithDeadlineFallback,
+} from '../services/examAutoSubmitService';
 import {
-  extractAlternativeMeanings,
   formatCountdown,
   getShuffledQuestionsForAttempt,
-  hashAnswer,
-  normalizeSpellingAnswer,
-  normalizeTranslationAnswer,
-  splitLeadingGermanArticle,
 } from '../lib/utils';
-import { saveExamProgress, submitExamAttempt } from '../services/firestoreService';
+import { saveExamProgress } from '../services/firestoreService';
 import {
-  AiCheckDecision,
-  AnswerCheckMethod,
   AnswerValue,
   Exam,
   ExamAttempt,
@@ -53,12 +46,6 @@ const writeStoredLockedIds = (attemptId: string, locked: Record<string, boolean>
   } catch {
     // Ignore storage quota errors
   }
-};
-
-const hasNonEmptyAnswer = (val: AnswerValue | undefined): boolean => {
-  if (!val) return false;
-  if (typeof val === 'string') return val.trim().length > 0;
-  return Object.keys(val).length > 0;
 };
 
 export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
@@ -122,11 +109,14 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
     return Math.max(0, deadlineMs - Date.now());
   });
   const [submitting, setSubmitting] = useState(false);
+  const [autoSubmittingNotice, setAutoSubmittingNotice] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedLeftId, setSelectedLeftId] = useState<Record<string, string>>({});
 
   const autoSubmittedRef = useRef(false);
+  const preDeadlineFlushedRef = useRef(false);
+  const draftDebounceRef = useRef<number | null>(null);
   const answersRef = useRef(answers);
   const scoresRef = useRef(questionScores);
   const lockedRef = useRef(lockedIds);
@@ -156,119 +146,64 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
     ) / 10;
   }, [questionScores]);
 
-  const evaluateStep1And2 = useCallback(
-    async (
-      q: ExamQuestion,
-      val: AnswerValue
-    ): Promise<{ score: number; method: AnswerCheckMethod | null }> => {
-      if (exam.examType === 'SENTENCE_MAKING') return { score: 0, method: null };
-
-      if (exam.examType === 'MATCHING') {
-        if (typeof val !== 'object' || !val) return { score: 0, method: null };
-        const perPairPoints = q.leftItems?.length ? q.points / q.leftItems.length : 1;
-        let correctPairs = 0;
-        for (const [leftId, rightText] of Object.entries(val)) {
-          const h = await hashAnswer(exam.id, q.id, `${leftId}=${rightText}`);
-          if (q.answerHashes.includes(h)) {
-            correctPairs += 1;
-          }
-        }
-        return {
-          score: Math.round(correctPairs * perPairPoints * 10) / 10,
-          method: correctPairs > 0 ? 'EXACT' : null,
-        };
-      }
-
-      const rawStr = typeof val === 'string' ? val : '';
-      if (!rawStr.trim()) return { score: 0, method: null };
-
-      const normalized =
-        exam.examType === 'SPELLING'
-          ? normalizeSpellingAnswer(rawStr)
-          : normalizeTranslationAnswer(rawStr);
-
-      const word = vocabById.get(q.wordId);
-
-      // Step 1: Exact Matching against primary answer
-      if (word) {
-        const primary = q.direction === 'DE_TO_BN' ? word.bengali : word.german;
-        const normalizedPrimary =
-          exam.examType === 'SPELLING'
-            ? normalizeSpellingAnswer(primary)
-            : normalizeTranslationAnswer(primary);
-        if (normalized && normalized === normalizedPrimary) {
-          return { score: q.points, method: 'EXACT' };
-        }
-      }
-
-      // Step 2: Alternative Answer Matching (hashes + extracted / , ; | variants)
-      const h = await hashAnswer(exam.id, q.id, normalized);
-      if (q.answerHashes.includes(h)) {
-        return {
-          score: q.points,
-          method: word ? 'ALTERNATIVE' : 'EXACT',
-        };
-      }
-
-      if (word && exam.examType === 'TRANSLATION') {
-        const altSource = q.direction === 'DE_TO_BN' ? word.bengali : word.german;
-        const alternatives = extractAlternativeMeanings(altSource, word.acceptedVariants);
-        const studentSplit =
-          q.direction === 'BN_TO_DE' ? splitLeadingGermanArticle(normalized) : null;
-
-        const matchedAlt = alternatives.some((alt) => {
-          const normAlt = normalizeTranslationAnswer(alt);
-          if (normAlt === normalized) return true;
-          if (q.direction === 'BN_TO_DE' && studentSplit) {
-            const altSplit = splitLeadingGermanArticle(normAlt);
-            if (altSplit.core && altSplit.core === studentSplit.core) {
-              // If the database entry has an article (der/die/das), student MUST provide that exact article.
-              if (altSplit.article) {
-                return studentSplit.article === altSplit.article;
-              }
-              return true;
-            }
-          }
-          return false;
-        });
-        if (matchedAlt) {
-          return { score: q.points, method: 'ALTERNATIVE' };
-        }
-      }
-
-      return { score: 0, method: null };
-    },
-    [exam.examType, exam.id, vocabById]
-  );
-
   const evaluateQuestion = useCallback(
     async (q: ExamQuestion, val: AnswerValue): Promise<number> => {
-      const res = await evaluateStep1And2(q, val);
+      const res = await evaluateStep1And2ForQuestion({
+        exam,
+        question: q,
+        val,
+        vocabById,
+      });
       return res.score;
     },
-    [evaluateStep1And2]
+    [exam, vocabById]
   );
 
   const persistProgressSnapshot = useCallback(
-    (nextAnswers: Record<string, AnswerValue>, nextScores: Record<string, number>) => {
+    async (nextAnswers: Record<string, AnswerValue>, nextScores: Record<string, number>) => {
       const deadlineMs = attempt.deadlineAt?.toMillis ? attempt.deadlineAt.toMillis() : Date.now();
-      if (Date.now() > deadlineMs - 1500) return;
+      if (Date.now() > deadlineMs - 1000) return;
       setSavingDraft(true);
       const marks = Object.values(nextScores).reduce((s, n) => s + (Number(n) || 0), 0);
       const count = exam.questions.filter((qq) => hasNonEmptyAnswer(nextAnswers[qq.id])).length;
-      saveExamProgress({
-        attemptId: attempt.id,
-        answers: nextAnswers,
-        questionScores: nextScores,
-        answeredCount: count,
-        obtainedMarks: Math.round(marks * 10) / 10,
-        totalMarks: exam.totalMarks,
-      })
-        .catch(() => {})
-        .finally(() => setSavingDraft(false));
+      try {
+        await saveExamProgress({
+          attemptId: attempt.id,
+          answers: nextAnswers,
+          questionScores: nextScores,
+          answeredCount: count,
+          obtainedMarks: Math.round(marks * 10) / 10,
+          totalMarks: exam.totalMarks,
+        });
+      } catch {
+        // ignore transient draft sync errors
+      } finally {
+        setSavingDraft(false);
+      }
     },
     [attempt.deadlineAt, attempt.id, exam.questions, exam.totalMarks]
   );
+
+  const scheduleDebouncedDraftSave = useCallback(
+    (nextAnswers: Record<string, AnswerValue>, nextScores: Record<string, number>) => {
+      if (draftDebounceRef.current !== null) {
+        window.clearTimeout(draftDebounceRef.current);
+      }
+      draftDebounceRef.current = window.setTimeout(() => {
+        draftDebounceRef.current = null;
+        void persistProgressSnapshot(nextAnswers, nextScores);
+      }, 1200);
+    },
+    [persistProgressSnapshot]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (draftDebounceRef.current !== null) {
+        window.clearTimeout(draftDebounceRef.current);
+      }
+    };
+  }, []);
 
   const lockQuestionById = useCallback(
     (questionId: string, nextAnswersOverride?: Record<string, AnswerValue>, nextScoresOverride?: Record<string, number>) => {
@@ -302,148 +237,16 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
     async (isAuto: boolean, expiredBeforeMount = false) => {
       if (submitting || autoSubmittedRef.current) return;
       autoSubmittedRef.current = true;
+      if (draftDebounceRef.current !== null) {
+        window.clearTimeout(draftDebounceRef.current);
+        draftDebounceRef.current = null;
+      }
       setSubmitting(true);
+      if (isAuto) setAutoSubmittingNotice(true);
       setErrorMsg(null);
 
       try {
         const currentAnswers = answersRef.current;
-        const computedScores: Record<string, number> = { ...scoresRef.current };
-        const computedFeedback: Record<string, string> = {};
-        const computedDecisions: Record<string, AiCheckDecision> = {};
-        const computedMethods: Record<string, AnswerCheckMethod> = {};
-        let hasExistingManualReview = false;
-
-        interface PendingAiItem {
-          question: ExamQuestion;
-          word: VocabularyWord;
-          examMode: AiExamGradeMode;
-          studentAnswer: string;
-        }
-        const pendingAiItems: PendingAiItem[] = [];
-
-        if (!expiredBeforeMount) {
-          if (exam.examType === 'SENTENCE_MAKING') {
-            hasExistingManualReview = true;
-            for (const q of exam.questions) {
-              const ans = currentAnswers[q.id];
-              const text = typeof ans === 'string' ? ans.trim() : '';
-              if (!text) {
-                computedScores[q.id] = 0;
-                computedDecisions[q.id] = 'Incorrect';
-                computedMethods[q.id] = 'EXACT';
-                computedFeedback[q.id] = 'কোনো বাক্য লেখা হয়নি।';
-                continue;
-              }
-              const word = vocabById.get(q.wordId);
-              if (word) {
-                computedScores[q.id] = 0;
-                computedDecisions[q.id] = 'Review';
-                computedMethods[q.id] = 'AI_SEMANTIC';
-                computedFeedback[q.id] =
-                  'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
-                pendingAiItems.push({
-                  question: q,
-                  word,
-                  examMode: 'SENTENCE_MAKING',
-                  studentAnswer: text,
-                });
-              } else {
-                computedScores[q.id] = 0;
-                computedDecisions[q.id] = 'Review';
-                computedMethods[q.id] = 'AI_SEMANTIC';
-                computedFeedback[q.id] = 'ইনস্ট্রাক্টর যাচাইয়ের জন্য পাঠানো হয়েছে।';
-              }
-            }
-          } else {
-            for (const q of exam.questions) {
-              const ans = currentAnswers[q.id] || '';
-              const step12 = await evaluateStep1And2(q, ans);
-              computedScores[q.id] = step12.score;
-
-              if (step12.method) {
-                computedMethods[q.id] = step12.method;
-                if (exam.examType === 'TRANSLATION') {
-                  computedDecisions[q.id] = 'Correct';
-                  computedFeedback[q.id] =
-                    step12.method === 'EXACT'
-                      ? 'সঠিক উত্তর (Exact Match)।'
-                      : 'বিকল্প সঠিক উত্তর গ্রহণ করা হয়েছে (Alternative Match)।';
-                }
-              } else if (
-                exam.examType === 'TRANSLATION' &&
-                typeof ans === 'string' &&
-                ans.trim().length > 0
-              ) {
-                const word = vocabById.get(q.wordId);
-                if (word) {
-                  // Deterministic check: if BN_TO_DE target requires an article (der/die/das) and student omitted or used the wrong article for the same noun, mark Incorrect immediately
-                  if (q.direction === 'BN_TO_DE') {
-                    const studentSplit = splitLeadingGermanArticle(
-                      normalizeTranslationAnswer(ans)
-                    );
-                    const alternatives = extractAlternativeMeanings(
-                      word.german,
-                      word.acceptedVariants
-                    );
-                    const articleMismatch = alternatives
-                      .map((alt) => splitLeadingGermanArticle(normalizeTranslationAnswer(alt)))
-                      .find(
-                        (altSplit) =>
-                          Boolean(altSplit.article) &&
-                          altSplit.core === studentSplit.core &&
-                          altSplit.article !== studentSplit.article
-                      );
-                    if (articleMismatch && articleMismatch.article) {
-                      computedScores[q.id] = 0;
-                      computedDecisions[q.id] = 'Incorrect';
-                      computedMethods[q.id] = 'EXACT';
-                      computedFeedback[q.id] = !studentSplit.article
-                        ? `জার্মান Noun-এর আগে সঠিক আর্টিকেল (${articleMismatch.article}) লিখতে হবে।`
-                        : `ভুল আর্টিকেল দেওয়া হয়েছে — সঠিক আর্টিকেল হবে "${articleMismatch.article}"।`;
-                      continue;
-                    }
-                  }
-
-                  computedScores[q.id] = 0;
-                  computedDecisions[q.id] = 'Review';
-                  computedMethods[q.id] = 'AI_SEMANTIC';
-                  computedFeedback[q.id] =
-                    'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
-                  pendingAiItems.push({
-                    question: q,
-                    word,
-                    examMode:
-                      q.direction === 'BN_TO_DE'
-                        ? 'TRANSLATION_BN_TO_DE'
-                        : 'TRANSLATION_DE_TO_BN',
-                    studentAnswer: ans.trim(),
-                  });
-                } else {
-                  computedDecisions[q.id] = 'Review';
-                  computedMethods[q.id] = 'AI_SEMANTIC';
-                  computedFeedback[q.id] =
-                    'মূল শব্দটি শব্দভান্ডারে না পাওয়ায় ইনস্ট্রাক্টর রিভিউ প্রয়োজন।';
-                  hasExistingManualReview = true;
-                }
-              } else if (
-                exam.examType === 'TRANSLATION' &&
-                (!ans || (typeof ans === 'string' && !ans.trim()))
-              ) {
-                computedDecisions[q.id] = 'Incorrect';
-                computedMethods[q.id] = 'EXACT';
-              }
-            }
-          }
-        }
-
-        const needsManualReview = hasExistingManualReview || pendingAiItems.length > 0;
-        const totalObtained =
-          Math.round(
-            Object.values(computedScores).reduce((s, n) => s + (Number(n) || 0), 0) * 10
-          ) / 10;
-        const finalAnsweredCount = exam.questions.filter((q) =>
-          hasNonEmptyAnswer(currentAnswers[q.id])
-        ).length;
 
         const allLocked: Record<string, boolean> = {};
         exam.questions.forEach((q) => {
@@ -453,106 +256,85 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
         setLockedIds(allLocked);
         writeStoredLockedIds(attempt.id, allLocked);
 
-        await submitExamAttempt({
+        await submitAttemptWithDeadlineFallback({
           attempt,
           exam,
           answers: currentAnswers,
-          questionScores: computedScores,
-          questionFeedback: computedFeedback,
-          aiDecisions: computedDecisions,
-          checkingMethods: computedMethods,
-          needsManualReview,
-          answeredCount: finalAnsweredCount,
-          obtainedMarks: totalObtained,
+          vocabById,
           isAutoSubmit: isAuto,
-          deadlineExpiredOnServer: expiredBeforeMount,
+          expiredBeforeMount,
         });
-
-        if (pendingAiItems.length > 0) {
-          const requestItems: AiGradeRequestItem[] = pendingAiItems.map((item) => ({
-            questionId: item.question.id,
-            examMode: item.examMode,
-            germanWord: item.word.german,
-            expectedBengali: item.word.bengali,
-            partOfSpeech: item.word.partOfSpeech,
-            exampleGerman: item.word.exampleSentence,
-            exampleBengali: item.word.exampleSentenceBn,
-            alternativeMeanings: extractAlternativeMeanings(
-              item.question.direction === 'BN_TO_DE' ? item.word.german : item.word.bengali,
-              item.word.acceptedVariants
-            ),
-            studentAnswer: item.studentAnswer,
-          }));
-
-          startBackgroundAiCheckForAttempt({
-            attemptId: attempt.id,
-            uid: attempt.uid,
-            exam,
-            requestItems,
-            initialScores: computedScores,
-            initialFeedback: computedFeedback,
-            initialDecisions: computedDecisions,
-            initialMethods: computedMethods,
-            hasExistingManualReview,
-            isAutoSubmit: isAuto,
-          });
-        }
 
         onFinished(attempt.id);
       } catch (err) {
         autoSubmittedRef.current = false;
         setSubmitting(false);
+        setAutoSubmittingNotice(false);
         setErrorMsg(err instanceof Error ? err.message : 'Submission failed.');
       }
     },
-    [attempt, evaluateStep1And2, exam, onFinished, submitting, vocabById]
+    [attempt, exam, onFinished, submitting, vocabById]
   );
 
-  // Synced countdown interval + auto-submit on 00:00
+  // Synced countdown interval + pre-deadline draft flush + auto-submit on 00:00 (including tab wake/focus)
   useEffect(() => {
     const deadlineMs = attempt.deadlineAt?.toMillis ? attempt.deadlineAt.toMillis() : Date.now();
-    const initialRemaining = deadlineMs - Date.now();
-    if (initialRemaining <= 0 && attempt.status === 'RUNNING') {
-      setRemainingMs(0);
-      handleFinalSubmit(true, true);
+
+    const checkClock = () => {
+      const left = deadlineMs - Date.now();
+      if (left <= 0) {
+        setRemainingMs(0);
+        if (attempt.status === 'RUNNING') {
+          void handleFinalSubmit(true, left < -35_000);
+        }
+        return true;
+      }
+      setRemainingMs(left);
+      if (left <= 3000 && !preDeadlineFlushedRef.current && attempt.status === 'RUNNING') {
+        preDeadlineFlushedRef.current = true;
+        void persistProgressSnapshot(answersRef.current, scoresRef.current);
+      }
+      return false;
+    };
+
+    if (checkClock()) {
       return;
     }
 
     const timer = window.setInterval(() => {
-      const left = deadlineMs - Date.now();
-      if (left <= 0) {
-        setRemainingMs(0);
+      if (checkClock()) {
         window.clearInterval(timer);
-        handleFinalSubmit(true, false);
-      } else {
-        setRemainingMs(left);
       }
     }, 500);
 
-    return () => window.clearInterval(timer);
-  }, [attempt.deadlineAt, attempt.status, handleFinalSubmit]);
+    const handleWakeCheck = () => {
+      if (document.visibilityState === 'hidden') {
+        void persistProgressSnapshot(answersRef.current, scoresRef.current);
+      } else {
+        checkClock();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleWakeCheck);
+    window.addEventListener('focus', handleWakeCheck);
+    window.addEventListener('pagehide', handleWakeCheck);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleWakeCheck);
+      window.removeEventListener('focus', handleWakeCheck);
+      window.removeEventListener('pagehide', handleWakeCheck);
+    };
+  }, [attempt.deadlineAt, attempt.status, handleFinalSubmit, persistProgressSnapshot]);
 
   // Periodic background draft sync every 12s while running
   useEffect(() => {
     if (isLocked) return;
     const interval = window.setInterval(() => {
-      const deadlineMs = attempt.deadlineAt?.toMillis ? attempt.deadlineAt.toMillis() : Date.now();
-      if (Date.now() > deadlineMs - 2000) return;
-      const currentAnswers = answersRef.current;
-      const currentScores = scoresRef.current;
-      const marks = Object.values(currentScores).reduce((s, n) => s + (Number(n) || 0), 0);
-      const count = exam.questions.filter((q) => hasNonEmptyAnswer(currentAnswers[q.id])).length;
-      saveExamProgress({
-        attemptId: attempt.id,
-        answers: currentAnswers,
-        questionScores: currentScores,
-        answeredCount: count,
-        obtainedMarks: Math.round(marks * 10) / 10,
-        totalMarks: exam.totalMarks,
-      }).catch(() => {});
+      void persistProgressSnapshot(answersRef.current, scoresRef.current);
     }, 12000);
     return () => window.clearInterval(interval);
-  }, [attempt.deadlineAt, attempt.id, exam.questions, exam.totalMarks, isLocked]);
+  }, [isLocked, persistProgressSnapshot]);
 
   const updateAnswer = async (q: ExamQuestion, val: AnswerValue) => {
     if (isLocked || remainingMs <= 0 || lockedRef.current[q.id]) return;
@@ -581,9 +363,13 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
       if (totalPairs > 0 && pairedCount >= totalPairs) {
         lockQuestionById(q.id, nextAnswers, nextScores);
       } else {
-        persistProgressSnapshot(nextAnswers, nextScores);
+        void persistProgressSnapshot(nextAnswers, nextScores);
       }
+      return;
     }
+
+    // Written inputs (TRANSLATION, SPELLING, FILL_BLANKS, SENTENCE_MAKING): debounced sync while typing
+    scheduleDebouncedDraftSave(nextAnswers, nextScores);
   };
 
   const handleConfirmQuestionLock = async (q: ExamQuestion) => {
@@ -663,6 +449,21 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
           </div>
         </div>
       </div>
+
+      {autoSubmittingNotice && (
+        <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-xs sm:text-sm font-medium text-amber-900 dark:text-amber-200 font-bengali">
+          নির্ধারিত সময় শেষ! আপনার উত্তরপত্র স্বয়ংক্রিয়ভাবে সাবমিট (Auto-Submit) হচ্ছে...
+        </div>
+      )}
+
+      {!autoSubmittingNotice && urgentTimer && remainingMs > 0 && (
+        <div className="p-3.5 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/90 dark:bg-rose-950/40 text-xs font-medium text-rose-800 dark:text-rose-200 font-bengali flex items-center gap-2">
+          <Clock className="w-4 h-4 shrink-0" />
+          <span>
+            সময় প্রায় শেষ ({formatCountdown(remainingMs)})! সময় 00:00 হলেই পরীক্ষা স্বয়ংক্রিয়ভাবে সাবমিট হয়ে যাবে।
+          </span>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="p-4 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300">
@@ -968,7 +769,10 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
         <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={onExit}
+            onClick={async () => {
+              await persistProgressSnapshot(answersRef.current, scoresRef.current);
+              onExit();
+            }}
             disabled={submitting}
             className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 text-xs font-medium rounded-lg border border-[#cfeae2] dark:border-[#183044] text-slate-700 dark:text-slate-300 hover:bg-teal-50/70 dark:hover:bg-[#132738] cursor-pointer text-center"
           >
@@ -981,7 +785,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
             className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white transition-all disabled:opacity-60 cursor-pointer"
           >
             <Send className="w-4 h-4" />
-            {submitting ? 'Submitting...' : 'Submit Exam'}
+            {autoSubmittingNotice ? 'Auto-Submitting...' : submitting ? 'Submitting...' : 'Submit Exam'}
           </button>
         </div>
       </div>
