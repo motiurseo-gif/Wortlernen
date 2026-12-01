@@ -137,7 +137,6 @@ export async function evaluateFullAttemptAnswers(params: {
   let hasExistingManualReview = false;
 
   if (exam.examType === 'SENTENCE_MAKING') {
-    hasExistingManualReview = true;
     for (const q of exam.questions) {
       const ans = answers[q.id];
       const text = typeof ans === 'string' ? ans.trim() : '';
@@ -167,6 +166,7 @@ export async function evaluateFullAttemptAnswers(params: {
           studentAnswer: text,
         });
       } else {
+        hasExistingManualReview = true;
         computedScores[q.id] = 0;
         computedDecisions[q.id] = 'Review';
         computedMethods[q.id] = 'AI_SEMANTIC';

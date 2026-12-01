@@ -13,12 +13,19 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { DataProvider, useData } from './contexts/DataContext';
 import { ThemeProvider } from './contexts/ThemeContext';
+import {
+  buildPendingAiItemsFromAttempt,
+  startBackgroundAiCheckForAttempt,
+  useAiCheckingAttemptIds,
+  warmUpAiBackend,
+} from './services/aiGradingService';
 import { submitAttemptWithDeadlineFallback } from './services/examAutoSubmitService';
 import { AppView, Exam, ExamAttempt } from './types';
 
 const AppWorkspace: React.FC = () => {
   const { firebaseUser, userProfile, authReady, needsVerification, isAdmin } = useAuth();
   const { exams, myAttempts, vocabulary } = useData();
+  const aiCheckingIds = useAiCheckingAttemptIds();
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [selectedExam, setSelectedExam] = useState<Exam | null>(null);
@@ -30,6 +37,7 @@ const AppWorkspace: React.FC = () => {
   const [autoSubmitNotice, setAutoSubmitNotice] = useState<string | null>(null);
 
   const autoSubmittedIdsRef = useRef<Set<string>>(new Set());
+  const resumedAiAttemptIdsRef = useRef<Set<string>>(new Set());
 
   const vocabById = useMemo(() => new Map(vocabulary.map((w) => [w.id, w])), [vocabulary]);
 
@@ -108,6 +116,56 @@ const AppWorkspace: React.FC = () => {
     myAttempts,
     userProfile?.approved,
   ]);
+
+  // Resume interrupted background AI review & publishing for recent PENDING_REVIEW attempts (within Firestore 300s window)
+  useEffect(() => {
+    if (!firebaseUser || !userProfile?.approved || vocabulary.length === 0) return;
+
+    const now = Date.now();
+    const pendingAttempts = myAttempts.filter((a) => a.status === 'PENDING_REVIEW');
+    for (const attempt of pendingAttempts) {
+      if (aiCheckingIds.has(attempt.id)) continue;
+      if (resumedAiAttemptIdsRef.current.has(attempt.id)) continue;
+
+      const submittedMs = attempt.submittedAt?.toMillis?.() || 0;
+      if (!submittedMs || now - submittedMs > 270_000) continue;
+
+      const exam = exams.find((e) => e.id === attempt.examId);
+      if (!exam) continue;
+      if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') continue;
+
+      const { requestItems, hasExistingManualReview } = buildPendingAiItemsFromAttempt({
+        exam,
+        attempt,
+        vocabById,
+      });
+      if (requestItems.length === 0) continue;
+
+      const hasAiPlaceholder = requestItems.some((item) =>
+        (attempt.questionFeedback?.[item.questionId] || '').includes('AI যাচাই চলছে')
+      );
+      if (!hasAiPlaceholder && exam.examType !== 'SENTENCE_MAKING') continue;
+
+      warmUpAiBackend();
+      resumedAiAttemptIdsRef.current.add(attempt.id);
+
+      const deadlineMs = attempt.deadlineAt?.toMillis?.() || 0;
+      const wasAutoSubmit = Boolean(deadlineMs && submittedMs >= deadlineMs - 1000);
+
+      startBackgroundAiCheckForAttempt({
+        attemptId: attempt.id,
+        uid: attempt.uid,
+        exam,
+        requestItems,
+        initialScores: attempt.questionScores || {},
+        initialFeedback: attempt.questionFeedback || {},
+        initialDecisions: attempt.aiDecisions || {},
+        initialMethods: attempt.checkingMethods || {},
+        hasExistingManualReview,
+        isAutoSubmit: wasAutoSubmit,
+      });
+    }
+  }, [aiCheckingIds, exams, firebaseUser, myAttempts, userProfile?.approved, vocabById, vocabulary.length]);
 
   // Sync URL hash or recover if activeRunner finished
   useEffect(() => {

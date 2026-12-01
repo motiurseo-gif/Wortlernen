@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { auth } from '../lib/firebase';
-import { AiCheckDecision, AnswerCheckMethod, Exam } from '../types';
+import { extractAlternativeMeanings } from '../lib/utils';
+import { AiCheckDecision, AnswerCheckMethod, Exam, ExamAttempt, VocabularyWord } from '../types';
 import { finalizeAttemptWithAiResults } from './firestoreService';
 
 export type AiExamGradeMode =
@@ -86,6 +87,10 @@ export function warmUpAiBackend(): void {
   fetch(`${apiBase}/api/health`, { method: 'GET' }).catch(() => {});
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function evaluateAnswersWithAi(
   items: AiGradeRequestItem[]
 ): Promise<AiGradeBatchResult> {
@@ -110,38 +115,75 @@ export async function evaluateAnswersWithAi(
   let usedStaticFallback = false;
 
   const runChunk = async (chunk: AiGradeRequestItem[]): Promise<AiGradeResponseItem[]> => {
-    const res = await fetch(gradeEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ items: chunk }),
-    });
+    const retryDelays = [2500, 5000, 8000];
+    let lastErr: unknown;
 
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.includes('application/json')) {
-      usedStaticFallback = true;
-      return chunk.map((item) => ({
-        questionId: item.questionId,
-        decision: 'Review',
-        confidence: 0,
-        scoreRatio: 0,
-        reasonBn:
-          'AI ব্যাকএন্ড সার্ভার সংযুক্ত না থাকায় উত্তরটি ইনস্ট্রাক্টর রিভিউতে পাঠানো হয়েছে।',
-      }));
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        const res = await fetch(gradeEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ items: chunk }),
+        });
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
+
+        if (!contentType.includes('application/json')) {
+          if (apiBase && attempt < retryDelays.length) {
+            fetch(`${apiBase}/api/health`, { method: 'GET' }).catch(() => {});
+            await sleep(retryDelays[attempt]);
+            continue;
+          }
+          usedStaticFallback = true;
+          return chunk.map((item) => ({
+            questionId: item.questionId,
+            decision: 'Review',
+            confidence: 0,
+            scoreRatio: 0,
+            reasonBn:
+              'AI ব্যাকএন্ড সার্ভার সংযুক্ত না থাকায় উত্তরটি ইনস্ট্রাক্টর রিভিউতে পাঠানো হয়েছে।',
+          }));
+        }
+
+        const data = (await res.json().catch(() => ({}))) as {
+          results?: AiGradeResponseItem[];
+          error?: string;
+        };
+
+        if (!res.ok || !Array.isArray(data.results)) {
+          if (isTransientStatus && attempt < retryDelays.length) {
+            await sleep(retryDelays[attempt]);
+            continue;
+          }
+          throw new Error(data.error || `AI semantic checking failed (HTTP ${res.status}).`);
+        }
+
+        return data.results;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        const isNetworkError =
+          err instanceof TypeError ||
+          msg.includes('failed to fetch') ||
+          msg.includes('network') ||
+          msg.includes('load failed');
+
+        if (isNetworkError && attempt < retryDelays.length) {
+          if (apiBase) {
+            fetch(`${apiBase}/api/health`, { method: 'GET' }).catch(() => {});
+          }
+          await sleep(retryDelays[attempt]);
+          continue;
+        }
+        throw err;
+      }
     }
 
-    const data = (await res.json().catch(() => ({}))) as {
-      results?: AiGradeResponseItem[];
-      error?: string;
-    };
-
-    if (!res.ok || !Array.isArray(data.results)) {
-      throw new Error(data.error || `AI semantic checking failed (HTTP ${res.status}).`);
-    }
-
-    return data.results;
+    throw lastErr instanceof Error ? lastErr : new Error('AI semantic checking failed.');
   };
 
   const allResults: AiGradeResponseItem[] = [];
@@ -155,6 +197,66 @@ export async function evaluateAnswersWithAi(
     results: allResults,
     staticFallback: usedStaticFallback,
   };
+}
+
+export function buildPendingAiItemsFromAttempt(params: {
+  exam: Exam;
+  attempt: ExamAttempt;
+  vocabById: Map<string, VocabularyWord>;
+}): { requestItems: AiGradeRequestItem[]; hasExistingManualReview: boolean } {
+  const { exam, attempt, vocabById } = params;
+  const requestItems: AiGradeRequestItem[] = [];
+  let hasExistingManualReview = false;
+
+  if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') {
+    return { requestItems, hasExistingManualReview };
+  }
+
+  for (const q of exam.questions) {
+    const rawAns = attempt.answers[q.id];
+    const text = typeof rawAns === 'string' ? rawAns.trim() : '';
+    if (!text) continue;
+
+    const method = attempt.checkingMethods?.[q.id];
+    const decision = attempt.aiDecisions?.[q.id];
+    const feedback = attempt.questionFeedback?.[q.id] || '';
+    const needsAiCheck =
+      exam.examType === 'SENTENCE_MAKING'
+        ? decision === 'Review' || feedback.includes('AI যাচাই চলছে') || !decision
+        : method === 'AI_SEMANTIC' && (decision === 'Review' || feedback.includes('AI যাচাই চলছে'));
+
+    if (!needsAiCheck) continue;
+
+    const word = vocabById.get(q.wordId);
+    if (!word) {
+      hasExistingManualReview = true;
+      continue;
+    }
+
+    const examMode: AiExamGradeMode =
+      exam.examType === 'SENTENCE_MAKING'
+        ? 'SENTENCE_MAKING'
+        : q.direction === 'BN_TO_DE'
+        ? 'TRANSLATION_BN_TO_DE'
+        : 'TRANSLATION_DE_TO_BN';
+
+    requestItems.push({
+      questionId: q.id,
+      examMode,
+      germanWord: word.german,
+      expectedBengali: word.bengali,
+      partOfSpeech: word.partOfSpeech,
+      exampleGerman: word.exampleSentence,
+      exampleBengali: word.exampleSentenceBn,
+      alternativeMeanings: extractAlternativeMeanings(
+        q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+        word.acceptedVariants
+      ),
+      studentAnswer: text,
+    });
+  }
+
+  return { requestItems, hasExistingManualReview };
 }
 
 export function startBackgroundAiCheckForAttempt(params: {
@@ -191,13 +293,16 @@ export function startBackgroundAiCheckForAttempt(params: {
 
   void (async () => {
     try {
-      const { results } = await evaluateAnswersWithAi(requestItems);
+      const { results, staticFallback } = await evaluateAnswersWithAi(requestItems);
+      if (staticFallback || results.length === 0) {
+        return;
+      }
 
       const nextScores: Record<string, number> = { ...initialScores };
       const nextFeedback: Record<string, string> = { ...initialFeedback };
       const nextDecisions: Record<string, AiCheckDecision> = { ...initialDecisions };
       const nextMethods: Record<string, AnswerCheckMethod> = { ...initialMethods };
-      let needsManualReview = hasExistingManualReview || exam.examType === 'SENTENCE_MAKING';
+      let needsManualReview = hasExistingManualReview;
 
       const qMap = new Map(exam.questions.map((q) => [q.id, q]));
       for (const result of results) {
@@ -210,7 +315,6 @@ export function startBackgroundAiCheckForAttempt(params: {
         if (exam.examType === 'SENTENCE_MAKING') {
           const suggested = Math.round(q.points * result.scoreRatio * 2) / 2;
           nextScores[q.id] = Math.max(0, Math.min(q.points, suggested));
-          needsManualReview = true;
         } else if (result.decision === 'Correct') {
           nextScores[q.id] = q.points;
         } else if (result.decision === 'Incorrect') {
@@ -239,7 +343,7 @@ export function startBackgroundAiCheckForAttempt(params: {
         checkingMethods: nextMethods,
       });
     } catch {
-      // Keep attempt safely in PENDING_REVIEW so instructor can inspect or click AI Auto-Check
+      // Keep attempt safely in PENDING_REVIEW so resume watcher or instructor AI Check & Publish can finalize it
     } finally {
       activeCheckingAttemptIds.delete(attemptId);
       notifyCheckingListeners();

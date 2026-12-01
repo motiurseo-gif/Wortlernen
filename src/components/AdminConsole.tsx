@@ -157,6 +157,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [overallFeedback, setOverallFeedback] = useState('');
   const [savingGrade, setSavingGrade] = useState(false);
   const [runningAiCheck, setRunningAiCheck] = useState(false);
+  const [publishingAiId, setPublishingAiId] = useState<string | null>(null);
+  const [bulkPublishingAi, setBulkPublishingAi] = useState(false);
 
   // Members & Invites & Notice State
   const [inviteEmail, setInviteEmail] = useState('');
@@ -195,7 +197,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const gradedManualAttempts = useMemo(
     () =>
       allAttempts.filter(
-        (a) => (a.examType === 'SENTENCE_MAKING' || a.examType === 'TRANSLATION') && a.status === 'GRADED'
+        (a) =>
+          (a.examType === 'SENTENCE_MAKING' || a.examType === 'TRANSLATION') &&
+          (a.status === 'GRADED' || a.status === 'SUBMITTED' || a.status === 'AUTO_SUBMITTED')
       ),
     [allAttempts]
   );
@@ -677,6 +681,146 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       fail(err);
     } finally {
       setSavingGrade(false);
+    }
+  };
+
+  const evaluateAttemptWithAiAndPublish = async (
+    att: ExamAttempt,
+    customOverallFeedback?: string
+  ): Promise<boolean> => {
+    if (!userProfile) return false;
+    const exam = exams.find((e) => e.id === att.examId);
+    if (!exam) {
+      throw new Error(`Exam definition not found for "${att.examTitle}".`);
+    }
+    if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') {
+      return false;
+    }
+
+    const requestItems: AiGradeRequestItem[] = [];
+    for (const q of exam.questions) {
+      const ans = att.answers[q.id];
+      const text = typeof ans === 'string' ? ans.trim() : '';
+      if (!text) continue;
+      const currentMethod = att.checkingMethods?.[q.id];
+      if (
+        exam.examType === 'TRANSLATION' &&
+        (currentMethod === 'EXACT' || currentMethod === 'ALTERNATIVE')
+      ) {
+        continue;
+      }
+      const word = vocabulary.find((w) => w.id === q.wordId);
+      if (!word) continue;
+
+      const examMode: AiExamGradeMode =
+        exam.examType === 'SENTENCE_MAKING'
+          ? 'SENTENCE_MAKING'
+          : q.direction === 'BN_TO_DE'
+          ? 'TRANSLATION_BN_TO_DE'
+          : 'TRANSLATION_DE_TO_BN';
+
+      requestItems.push({
+        questionId: q.id,
+        examMode,
+        germanWord: word.german,
+        expectedBengali: word.bengali,
+        partOfSpeech: word.partOfSpeech,
+        exampleGerman: word.exampleSentence,
+        exampleBengali: word.exampleSentenceBn,
+        alternativeMeanings: extractAlternativeMeanings(
+          q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+          word.acceptedVariants
+        ),
+        studentAnswer: text,
+      });
+    }
+
+    const nextScores: Record<string, number> = { ...att.questionScores };
+    const nextFeedback: Record<string, string> = { ...(att.questionFeedback || {}) };
+    const nextDecisions: Record<string, AiCheckDecision> = { ...(att.aiDecisions || {}) };
+    const nextMethods: Record<string, AnswerCheckMethod> = { ...(att.checkingMethods || {}) };
+
+    if (requestItems.length > 0) {
+      const { results, staticFallback } = await evaluateAnswersWithAi(requestItems);
+      if (staticFallback) {
+        throw new Error(
+          'AI backend server (/api/grade-answers) is not connected on this host. Run on AI Studio / Node server or configure VITE_API_BASE_URL.'
+        );
+      }
+
+      const qMap = new Map(exam.questions.map((q) => [q.id, q]));
+      for (const r of results) {
+        const q = qMap.get(r.questionId);
+        if (!q) continue;
+        nextDecisions[q.id] = r.decision;
+        nextMethods[q.id] = 'AI_SEMANTIC';
+        nextFeedback[q.id] = r.reasonBn;
+        const suggested = Math.round(q.points * r.scoreRatio * 2) / 2;
+        nextScores[q.id] = Math.max(0, Math.min(q.points, suggested));
+      }
+    }
+
+    for (const q of exam.questions) {
+      if (nextScores[q.id] === undefined) {
+        nextScores[q.id] = 0;
+      }
+      if (nextDecisions[q.id] === 'Review' && exam.examType === 'TRANSLATION') {
+        nextDecisions[q.id] = (nextScores[q.id] ?? 0) >= q.points ? 'Correct' : 'Incorrect';
+      }
+    }
+
+    await gradeSentenceAttempt({
+      attempt: att,
+      questionScores: nextScores,
+      questionFeedback: nextFeedback,
+      aiDecisions: nextDecisions,
+      checkingMethods: nextMethods,
+      adminFeedback: (customOverallFeedback ?? att.adminFeedback ?? '').trim(),
+      adminUid: userProfile.uid,
+    });
+    return true;
+  };
+
+  const handleAiCheckAndPublishSingle = async (att: ExamAttempt, fromModal = false) => {
+    if (publishingAiId || bulkPublishingAi || savingGrade) return;
+    warmUpAiBackend();
+    setPublishingAiId(att.id);
+    try {
+      const ok = await evaluateAttemptWithAiAndPublish(
+        att,
+        fromModal ? overallFeedback : att.adminFeedback
+      );
+      if (ok) {
+        if (fromModal) {
+          setGradingAttempt(null);
+        }
+        notify(`AI reviewed and published grade for ${att.userName}.`);
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      setPublishingAiId(null);
+    }
+  };
+
+  const handleAiCheckAndPublishAll = async () => {
+    const eligible = pendingReviewAttempts.filter(
+      (a) => a.examType === 'SENTENCE_MAKING' || a.examType === 'TRANSLATION'
+    );
+    if (eligible.length === 0 || bulkPublishingAi || publishingAiId) return;
+    warmUpAiBackend();
+    setBulkPublishingAi(true);
+    let publishedCount = 0;
+    try {
+      for (const att of eligible) {
+        const ok = await evaluateAttemptWithAiAndPublish(att, att.adminFeedback);
+        if (ok) publishedCount += 1;
+      }
+      notify(`AI reviewed and published ${publishedCount} pending submission(s).`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBulkPublishingAi(false);
     }
   };
 
@@ -1729,12 +1873,29 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       {activeTab === 'grading' && (
         <div className="space-y-6">
           <section className="bg-white dark:bg-[#0c1a27] border border-[#cfeae2] dark:border-[#183044] rounded-xl p-4 sm:p-6">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
-              Grading &amp; AI Review Queue ({pendingReviewAttempts.length} Pending)
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-              Review Sentence Making submissions and Translation answers flagged as Review by AI, assign final marks, and publish grades.
-            </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
+                  Grading &amp; AI Review Queue ({pendingReviewAttempts.length} Pending)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Let AI review &amp; publish pending exams in one click, or manually inspect marks before publishing.
+                </p>
+              </div>
+              {pendingReviewAttempts.some(
+                (a) => a.examType === 'SENTENCE_MAKING' || a.examType === 'TRANSLATION'
+              ) && (
+                <button
+                  type="button"
+                  disabled={bulkPublishingAi || Boolean(publishingAiId)}
+                  onClick={handleAiCheckAndPublishAll}
+                  className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white disabled:opacity-60 cursor-pointer shrink-0 shadow-xs transition-all"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {bulkPublishingAi ? 'AI Reviewing & Publishing...' : 'AI Check & Publish All'}
+                </button>
+              )}
+            </div>
 
             {pendingReviewAttempts.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
@@ -1746,6 +1907,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   const reviewFlagCount = Object.values(att.aiDecisions || {}).filter(
                     (d) => d === 'Review'
                   ).length;
+                  const canAiPublish =
+                    att.examType === 'SENTENCE_MAKING' || att.examType === 'TRANSLATION';
+                  const isPublishingThis = publishingAiId === att.id;
                   return (
                     <div key={att.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="min-w-0">
@@ -1758,13 +1922,26 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           {att.submittedAt?.toDate ? att.submittedAt.toDate().toLocaleString() : 'Just now'}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => openGradingAttempt(att)}
-                        className="w-full sm:w-auto min-h-[42px] px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white cursor-pointer shrink-0 shadow-xs transition-all"
-                      >
-                        Review &amp; Grade
-                      </button>
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                        {canAiPublish && (
+                          <button
+                            type="button"
+                            disabled={isPublishingThis || bulkPublishingAi}
+                            onClick={() => handleAiCheckAndPublishSingle(att)}
+                            className="w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white disabled:opacity-60 cursor-pointer shrink-0 shadow-xs transition-all"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            {isPublishingThis ? 'AI Publishing...' : 'AI Check & Publish'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openGradingAttempt(att)}
+                          className="w-full sm:w-auto min-h-[42px] px-4 py-2 text-xs font-semibold rounded-lg border border-[#cfeae2] dark:border-[#183044] text-slate-700 dark:text-slate-200 hover:bg-teal-50/70 dark:hover:bg-[#132738] cursor-pointer shrink-0 transition-all"
+                        >
+                          Review &amp; Grade
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -2512,9 +2689,29 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 >
                   Cancel
                 </button>
+                {(gradingAttempt.examType === 'SENTENCE_MAKING' ||
+                  gradingAttempt.examType === 'TRANSLATION') &&
+                  gradingAttempt.status === 'PENDING_REVIEW' && (
+                    <button
+                      type="button"
+                      disabled={
+                        savingGrade ||
+                        runningAiCheck ||
+                        publishingAiId === gradingAttempt.id ||
+                        bulkPublishingAi
+                      }
+                      onClick={() => handleAiCheckAndPublishSingle(gradingAttempt, true)}
+                      className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg border border-[#0d9488] text-[#0f766e] dark:text-[#14b8a6] hover:bg-teal-50/80 dark:hover:bg-[#14b8a6]/10 disabled:opacity-60 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {publishingAiId === gradingAttempt.id
+                        ? 'AI Publishing...'
+                        : 'AI Check & Publish'}
+                    </button>
+                  )}
                 <button
                   type="button"
-                  disabled={savingGrade}
+                  disabled={savingGrade || publishingAiId === gradingAttempt.id}
                   onClick={handlePublishGrade}
                   className="min-h-[42px] px-5 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white disabled:opacity-60 cursor-pointer shadow-xs transition-all"
                 >
