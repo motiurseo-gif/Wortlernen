@@ -3,6 +3,7 @@ import { ArrowRight, Check, CheckCircle2, Lock, Pencil, Play, ShieldCheck, X } f
 import { useAuth } from '../contexts/AuthContext';
 import { useData } from '../contexts/DataContext';
 import { formatDurationTaken } from '../lib/utils';
+import { useAiCheckingAttemptIds } from '../services/aiGradingService';
 import { AppView, BLUEPRINT_LIMITS, Exam } from '../types';
 
 interface MemberDashboardProps {
@@ -13,6 +14,7 @@ interface MemberDashboardProps {
 export const MemberDashboard: React.FC<MemberDashboardProps> = ({ onNavigate, onSelectExam }) => {
   const { userProfile, isAdmin, updateDisplayName } = useAuth();
   const { batches, vocabulary, exams, examTypeConfigs, examUserStatuses, myAttempts, leaderboard, loadingData } = useData();
+  const aiCheckingIds = useAiCheckingAttemptIds();
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [savingName, setSavingName] = useState(false);
@@ -450,9 +452,11 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({ onNavigate, on
                     <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                       {att.examTitle}
                     </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums font-bengali">
                       {att.status === 'PENDING_REVIEW'
-                        ? 'Pending Review'
+                        ? aiCheckingIds.has(att.id)
+                          ? 'AI Checking · অপেক্ষা করুন'
+                          : 'অপেক্ষা করুন (Pending Review)'
                         : att.status === 'RUNNING'
                         ? 'In Progress'
                         : att.status.replace('_', ' ')}
@@ -461,8 +465,12 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({ onNavigate, on
                     </p>
                   </div>
                   <div className="text-right shrink-0 font-mono tabular-nums">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {att.status === 'PENDING_REVIEW' ? 'Pending' : `${att.obtainedMarks}/${att.totalMarks}`}
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-bengali">
+                      {att.status === 'PENDING_REVIEW'
+                        ? aiCheckingIds.has(att.id)
+                          ? 'AI Checking'
+                          : 'Pending'
+                        : `${att.obtainedMarks}/${att.totalMarks}`}
                     </p>
                     {att.status !== 'PENDING_REVIEW' && (
                       <p className="text-xs text-[#0f766e] dark:text-[#14b8a6]">{att.percentage}%</p>

@@ -90,6 +90,10 @@ service cloud.firestore {
       return t in ['MCQ', 'TRANSLATION', 'SPELLING', 'FILL_BLANKS', 'MATCHING', 'SENTENCE_MAKING'];
     }
 
+    function isValidExamDifficulty(d) {
+      return d in ['EASY', 'MEDIUM', 'HARD'];
+    }
+
     function hasValidInvite() {
       return exists(/databases/$(database)/documents/adminInvites/$(userEmailLower())) &&
         get(/databases/$(database)/documents/adminInvites/$(userEmailLower())).data.active == true;
@@ -230,7 +234,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'title', 'description', 'instructions', 'examType', 'batchIds', 'weekNumbers',
           'durationMinutes', 'totalMarks', 'questionCount', 'maxAttempts',
-          'published', 'enabled', 'allowAnswerReview',
+          'published', 'enabled', 'allowAnswerReview', 'shuffleQuestions', 'difficulty',
           'availableFrom', 'availableUntil', 'questions',
           'createdBy', 'createdAt', 'updatedAt'
         ]) &&
@@ -248,6 +252,8 @@ service cloud.firestore {
         data.published is bool &&
         data.enabled is bool &&
         data.allowAnswerReview is bool &&
+        (!('shuffleQuestions' in data) || data.shuffleQuestions is bool) &&
+        (!('difficulty' in data) || isValidExamDifficulty(data.difficulty)) &&
         data.availableFrom is timestamp &&
         data.availableUntil is timestamp &&
         data.availableUntil >= data.availableFrom &&
@@ -612,7 +618,7 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'description', 'instructions', 'examType', 'batchIds', 'weekNumbers',
           'durationMinutes', 'totalMarks', 'questionCount', 'maxAttempts',
-          'published', 'enabled', 'allowAnswerReview',
+          'published', 'enabled', 'allowAnswerReview', 'shuffleQuestions', 'difficulty',
           'availableFrom', 'availableUntil', 'questions', 'updatedAt'
         ]);
 
@@ -781,6 +787,22 @@ service cloud.firestore {
             incoming().submittedAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'submittedAt', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2 Action D: Background AI semantic checking completion within 180s of instant submit
+          (
+            isApprovedMember() &&
+            existing().uid == request.auth.uid &&
+            existing().status == 'PENDING_REVIEW' &&
+            'submittedAt' in existing() &&
+            request.time <= existing().submittedAt + duration.value(180, 's') &&
+            incoming().submittedAt == existing().submittedAt &&
+            incoming().answers == existing().answers &&
+            incoming().status in ['SUBMITTED', 'AUTO_SUBMITTED', 'PENDING_REVIEW'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'questionScores', 'questionFeedback',
+              'aiDecisions', 'checkingMethods',
+              'obtainedMarks', 'percentage', 'updatedAt'
             ])
           )
         );

@@ -17,7 +17,11 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useData } from '../contexts/DataContext';
 import { useTheme } from '../contexts/ThemeContext';
-import { clearUserNotifications, markNotificationsRead } from '../services/firestoreService';
+import {
+  clearAllUsersNotifications,
+  clearUserNotifications,
+  markNotificationsRead,
+} from '../services/firestoreService';
 import { AppView, BLUEPRINT_LIMITS } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -33,6 +37,8 @@ export const Layout: React.FC<LayoutProps> = ({ activeView, onNavigate, children
   const { theme, toggleTheme } = useTheme();
   const [notifOpen, setNotifOpen] = useState(false);
   const [clearingNotifs, setClearingNotifs] = useState(false);
+  const [clearingAllUsersNotifs, setClearingAllUsersNotifs] = useState(false);
+  const [notifActionMsg, setNotifActionMsg] = useState<string | null>(null);
   const [clearedIds, setClearedIds] = useState<Set<string>>(() => new Set());
   const [editNameOpen, setEditNameOpen] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
@@ -81,6 +87,9 @@ export const Layout: React.FC<LayoutProps> = ({ activeView, onNavigate, children
   const handleToggleNotifications = async () => {
     const next = !notifOpen;
     setNotifOpen(next);
+    if (next) {
+      setNotifActionMsg(null);
+    }
     if (next && userProfile && unreadCount > 0) {
       await markNotificationsRead(userProfile.uid).catch(() => {});
     }
@@ -90,9 +99,13 @@ export const Layout: React.FC<LayoutProps> = ({ activeView, onNavigate, children
     if (!userProfile || visibleNotifications.length === 0 || clearingNotifs) return;
     const idsToHide = visibleNotifications.map((n) => n.id);
     setClearingNotifs(true);
+    setNotifActionMsg(null);
     setClearedIds((prev) => new Set([...prev, ...idsToHide]));
     try {
       await clearUserNotifications(userProfile.uid);
+      if (isAdmin) {
+        setNotifActionMsg('শুধু আপনার নিজের নোটিফিকেশন ক্লিয়ার হয়েছে।');
+      }
     } catch {
       setClearedIds((prev) => {
         const next = new Set(prev);
@@ -101,6 +114,25 @@ export const Layout: React.FC<LayoutProps> = ({ activeView, onNavigate, children
       });
     } finally {
       setClearingNotifs(false);
+    }
+  };
+
+  const handleClearAllUsersNotifications = async () => {
+    if (!userProfile || !isAdmin || clearingAllUsersNotifs) return;
+    setClearingAllUsersNotifs(true);
+    setNotifActionMsg(null);
+    try {
+      const deletedCount = await clearAllUsersNotifications();
+      await clearUserNotifications(userProfile.uid);
+      setNotifActionMsg(
+        deletedCount > 0
+          ? `সব ইউজারের (${deletedCount}টি) নোটিফিকেশন ক্লিয়ার হয়েছে।`
+          : 'সব ইউজারের নোটিফিকেশন ক্লিয়ার করা হয়েছে।'
+      );
+    } catch {
+      setNotifActionMsg('সব ইউজারের নোটিফিকেশন ক্লিয়ার করা যায়নি।');
+    } finally {
+      setClearingAllUsersNotifs(false);
     }
   };
 
@@ -283,29 +315,64 @@ export const Layout: React.FC<LayoutProps> = ({ activeView, onNavigate, children
 
               {notifOpen && (
                 <div className="fixed sm:absolute left-4 right-4 sm:left-auto sm:right-0 top-16 sm:top-12 sm:w-96 bg-white dark:bg-[#0c1a27] border border-[#cfeae2] dark:border-[#183044] rounded-xl shadow-lg z-40 overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[#cfeae2] dark:border-[#183044] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                  <div className="px-4 py-3 border-b border-[#cfeae2] dark:border-[#183044] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         Notifications
                       </span>
-                      <button
-                        type="button"
-                        onClick={handleClearNotifications}
-                        disabled={clearingNotifs || visibleNotifications.length === 0}
-                        title="Clear all notifications"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        {clearingNotifs ? 'Clearing...' : 'Clear'}
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {!isAdmin && (
+                          <button
+                            type="button"
+                            onClick={handleClearNotifications}
+                            disabled={clearingNotifs || visibleNotifications.length === 0}
+                            title="Clear all notifications"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            {clearingNotifs ? 'Clearing...' : 'Clear'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setNotifOpen(false)}
+                          className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setNotifOpen(false)}
-                      className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
-                    >
-                      Close
-                    </button>
+
+                    {isAdmin && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleClearNotifications}
+                          disabled={clearingNotifs || clearingAllUsersNotifs || visibleNotifications.length === 0}
+                          title="Clear only your own notifications"
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-[#cfeae2] dark:border-[#183044] text-slate-700 dark:text-slate-200 hover:bg-teal-50/70 dark:hover:bg-[#132738] disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer font-bengali whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3 h-3 shrink-0" />
+                          {clearingNotifs ? 'Clearing...' : 'Clear Mine (নিজের)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearAllUsersNotifications}
+                          disabled={clearingAllUsersNotifs || clearingNotifs}
+                          title="Delete notifications for all users"
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer font-bengali whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3 h-3 shrink-0" />
+                          {clearingAllUsersNotifs ? 'Clearing...' : 'Clear All Users (সবার)'}
+                        </button>
+                      </div>
+                    )}
+
+                    {notifActionMsg && (
+                      <p className="text-[11px] font-bengali text-[#0f766e] dark:text-[#14b8a6]">
+                        {notifActionMsg}
+                      </p>
+                    )}
                   </div>
                   <div className="max-h-80 overflow-y-auto divide-y divide-[#e2f4ee] dark:divide-[#132738]">
                     {visibleNotifications.length === 0 ? (

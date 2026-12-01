@@ -136,6 +136,8 @@
         "published": { "type": "boolean" },
         "enabled": { "type": "boolean" },
         "allowAnswerReview": { "type": "boolean" },
+        "shuffleQuestions": { "type": "boolean" },
+        "difficulty": { "type": "string", "enum": ["EASY", "MEDIUM", "HARD"] },
         "availableFrom": { "type": "string", "format": "date-time" },
         "availableUntil": { "type": "string", "format": "date-time" },
         "questions": { "type": "array" },

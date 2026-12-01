@@ -28,6 +28,7 @@ import {
   AiExamGradeMode,
   AiGradeRequestItem,
   evaluateAnswersWithAi,
+  warmUpAiBackend,
 } from '../services/aiGradingService';
 import {
   createExam,
@@ -54,6 +55,7 @@ import {
   EXAM_TYPE_DEFAULTS,
   Exam,
   ExamAttempt,
+  ExamDifficulty,
   ExamType,
   SUPER_ADMIN_EMAIL,
   UserProfile,
@@ -98,6 +100,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [durationMinutes, setDurationMinutes] = useState(15);
   const [published, setPublished] = useState(true);
   const [allowReview, setAllowReview] = useState(true);
+  const [shuffleQuestions, setShuffleQuestions] = useState(false);
+  const [difficulty, setDifficulty] = useState<ExamDifficulty>('MEDIUM');
   const [windowHours, setWindowHours] = useState(72);
   const [creatingExam, setCreatingExam] = useState(false);
   const [batchDropdownOpen, setBatchDropdownOpen] = useState(false);
@@ -138,6 +142,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [editWindowHours, setEditWindowHours] = useState(72);
   const [editPublished, setEditPublished] = useState(true);
   const [editAllowReview, setEditAllowReview] = useState(true);
+  const [editShuffleQuestions, setEditShuffleQuestions] = useState(false);
+  const [editDifficulty, setEditDifficulty] = useState<ExamDifficulty>('MEDIUM');
   const [editRegenerateQuestions, setEditRegenerateQuestions] = useState(false);
   const [editBatchDropdownOpen, setEditBatchDropdownOpen] = useState(false);
   const [savingEditExam, setSavingEditExam] = useState(false);
@@ -336,12 +342,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         examType,
         selectedBatches,
         vocabPool: selectedBatchesVocabPool,
+        allVocabPool: vocabulary.filter((w) => w.active),
         questionCount,
         pointsPerQuestion,
         durationMinutes,
         maxAttempts: 1,
         published,
         allowAnswerReview: allowReview,
+        shuffleQuestions,
+        difficulty: examType === 'MCQ' ? difficulty : undefined,
         availableFrom: now,
         availableUntil: until,
         adminUid: userProfile.uid,
@@ -419,6 +428,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     setEditWindowHours(derivedWindowHrs);
     setEditPublished(ex.published);
     setEditAllowReview(ex.allowAnswerReview);
+    setEditShuffleQuestions(Boolean(ex.shuffleQuestions));
+    setEditDifficulty(ex.difficulty || 'MEDIUM');
     setEditRegenerateQuestions(false);
     setEditBatchDropdownOpen(false);
   };
@@ -457,11 +468,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         examType: editExamType,
         selectedBatches,
         vocabPool: editBatchesVocabPool,
+        allVocabPool: vocabulary.filter((w) => w.active),
         questionCount: editQuestionCount,
         pointsPerQuestion: editPointsPerQuestion,
         durationMinutes: editDurationMinutes,
         published: editPublished,
         allowAnswerReview: editAllowReview,
+        shuffleQuestions: editShuffleQuestions,
+        difficulty: editExamType === 'MCQ' ? editDifficulty : undefined,
         availableFrom: finalFrom,
         availableUntil: finalUntil,
         regenerateQuestions: editRegenerateQuestions,
@@ -519,6 +533,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   };
 
   const openGradingAttempt = (att: ExamAttempt) => {
+    warmUpAiBackend();
     const exam = exams.find((e) => e.id === att.examId);
     const initialScores: Record<string, number> = { ...att.questionScores };
     if (exam) {
@@ -874,6 +889,45 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               </div>
 
+              {examType === 'MCQ' && (
+                <div className="p-3.5 rounded-lg border border-[#cfeae2] dark:border-[#183044] bg-[#f0fdf9]/60 dark:bg-[#07111a] space-y-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-800 dark:text-slate-200 font-bengali">
+                      MCQ Difficulty Level (প্রশ্নের কঠিনতার মান)
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'EASY', label: 'Easy (সহজ)' },
+                          { id: 'MEDIUM', label: 'Medium (মাঝারি)' },
+                          { id: 'HARD', label: 'Hard (কঠিন)' },
+                        ] as const
+                      ).map((lvl) => (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => setDifficulty(lvl.id)}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer font-bengali ${
+                            difficulty === lvl.id
+                              ? 'bg-[#0f766e] text-white border-[#0f766e] dark:bg-[#14b8a6] dark:text-[#07111a] dark:border-[#14b8a6]'
+                              : 'bg-white dark:bg-[#0c1a27] text-slate-700 dark:text-slate-300 border-[#cfeae2] dark:border-[#183044] hover:bg-teal-50 dark:hover:bg-[#132738]'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-bengali">
+                    {difficulty === 'EASY'
+                      ? 'Easy: একই ক্যাটাগরি বা কাছাকাছি গ্রুপ থেকে তুলনামূলক সহজ অপশন।'
+                      : difficulty === 'HARD'
+                      ? 'Hard: একই সাব-ক্যাটাগরির অত্যন্ত কাছাকাছি অর্থ, বানান ও আর্টিকেলযুক্ত বিভ্রান্তিকর অপশন।'
+                      : 'Medium: একই ক্যাটাগরির বিভ্রান্তিকর অপশন (প্রতিটি অপশনই সমগোত্রীয় জার্মান শব্দ থেকে)।'}
+                  </p>
+                </div>
+              )}
+
               <div ref={batchDropdownRef} className="relative">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Select Weekly Vocabulary Batches ({selectedBatchesVocabPool.length} active words selected)
@@ -1084,6 +1138,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     />
                     Allow post-submission answer key review
                   </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-bengali">
+                    <input
+                      type="checkbox"
+                      checked={shuffleQuestions}
+                      onChange={(e) => setShuffleQuestions(e.target.checked)}
+                      className="rounded border-[#cfeae2] dark:border-[#183044] accent-[#0d9488] dark:accent-[#14b8a6]"
+                    />
+                    Shuffle questions per student (টিক দিলে সবার কাছে আলাদা সিরিয়ালে প্রশ্ন যাবে; না দিলে সবার কাছে একই সিরিয়াল থাকবে)
+                  </label>
                 </div>
 
                 <button
@@ -1177,7 +1240,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               {ex.title}
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                              {ex.examType.replace('_', ' ')} · {ex.durationMinutes} min · {ex.totalMarks} marks · {exAttempts.length} attempts
+                              {ex.examType.replace('_', ' ')}
+                              {ex.examType === 'MCQ' && ex.difficulty ? ` (${ex.difficulty})` : ''} · {ex.durationMinutes} min · {ex.totalMarks} marks · {exAttempts.length} attempts
                             </p>
                           </div>
                         </div>
@@ -1292,6 +1356,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             </td>
                             <td className="py-3.5 px-5 text-xs text-slate-600 dark:text-slate-300">
                               {ex.examType.replace('_', ' ')}
+                              {ex.examType === 'MCQ' && ex.difficulty ? ` · ${ex.difficulty}` : ''}
                             </td>
                             <td className="py-3.5 px-5">
                               <button
@@ -2524,6 +2589,41 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               </div>
 
+              {editExamType === 'MCQ' && (
+                <div className="p-3 rounded-lg border border-[#cfeae2] dark:border-[#183044] bg-[#f0fdf9]/60 dark:bg-[#07111a] space-y-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-800 dark:text-slate-200 font-bengali">
+                      MCQ Difficulty Level
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'EASY', label: 'Easy' },
+                          { id: 'MEDIUM', label: 'Medium' },
+                          { id: 'HARD', label: 'Hard' },
+                        ] as const
+                      ).map((lvl) => (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => setEditDifficulty(lvl.id)}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                            editDifficulty === lvl.id
+                              ? 'bg-[#0f766e] text-white border-[#0f766e] dark:bg-[#14b8a6] dark:text-[#07111a] dark:border-[#14b8a6]'
+                              : 'bg-white dark:bg-[#0c1a27] text-slate-700 dark:text-slate-300 border-[#cfeae2] dark:border-[#183044] hover:bg-teal-50 dark:hover:bg-[#132738]'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-bengali">
+                    Difficulty পরিবর্তন করলে সংরক্ষণের সময় একই ক্যাটাগরির নতুন অপশনসহ প্রশ্ন স্বয়ংক্রিয়ভাবে রিজেনারেট হবে।
+                  </p>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Weekly Vocabulary Batches ({editBatchesVocabPool.length} active words)
@@ -2684,6 +2784,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     className="rounded border-[#cfeae2] dark:border-[#183044] accent-[#0d9488] dark:accent-[#14b8a6]"
                   />
                   Allow post-submission answer key review
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer font-bengali">
+                  <input
+                    type="checkbox"
+                    checked={editShuffleQuestions}
+                    onChange={(e) => setEditShuffleQuestions(e.target.checked)}
+                    className="rounded border-[#cfeae2] dark:border-[#183044] accent-[#0d9488] dark:accent-[#14b8a6]"
+                  />
+                  Shuffle questions per student (টিক দিলে সবার কাছে আলাদা সিরিয়ালে প্রশ্ন যাবে; না দিলে সবার কাছে একই সিরিয়াল থাকবে)
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input

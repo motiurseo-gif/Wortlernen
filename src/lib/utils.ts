@@ -1,11 +1,13 @@
 import {
   BLUEPRINT_LIMITS,
   ExamAttempt,
+  ExamDifficulty,
   ExamQuestion,
   ExamSolution,
   ExamType,
   VocabularyWord,
 } from '../types';
+import { buildMcqOptionsForWord, generateNonPatternedSlotIndices } from './mcqGenerator';
 
 export function safeId(prefix = 'id'): string {
   const rand =
@@ -160,6 +162,138 @@ export function shuffleArray<T>(items: T[]): T[] {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+function hashStringToUint32(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function createSeededRng(seed: string): () => number {
+  let state = hashStringToUint32(seed) || 1;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function seededShuffleArray<T>(items: T[], seed: string): T[] {
+  const arr = [...items];
+  const rng = createSeededRng(seed);
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export function selectFrontBackMiddleSerial<T>(items: T[], count: number): T[] {
+  const n = items.length;
+  const target = Math.max(0, Math.min(n, count));
+  if (target === 0) return [];
+
+  const result: T[] = [];
+  const used = new Set<number>();
+  let front = 0;
+  let back = n - 1;
+  const midBase = Math.floor((n - 1) / 2);
+  let midStep = 0;
+
+  const tryPickIndex = (idx: number): boolean => {
+    if (idx < 0 || idx >= n || used.has(idx)) return false;
+    used.add(idx);
+    result.push(items[idx]);
+    return true;
+  };
+
+  while (result.length < target) {
+    let pickedAny = false;
+
+    // 1. From front (সামনে থেকে)
+    while (front < n && used.has(front)) front++;
+    if (front < n && result.length < target && tryPickIndex(front)) {
+      front++;
+      pickedAny = true;
+    }
+
+    // 2. From back (পিছন থেকে)
+    while (back >= 0 && used.has(back)) back--;
+    if (back >= 0 && result.length < target && tryPickIndex(back)) {
+      back--;
+      pickedAny = true;
+    }
+
+    // 3. From middle (মাঝ থেকে)
+    while (result.length < target) {
+      const offset = midStep === 0 ? 0 : midStep % 2 === 1 ? Math.ceil(midStep / 2) : -Math.ceil(midStep / 2);
+      const midIdx = midBase + offset;
+      midStep++;
+      if (midIdx < 0 && midBase - Math.ceil(midStep / 2) < 0 && midBase + Math.ceil(midStep / 2) >= n) {
+        break;
+      }
+      if (midIdx >= 0 && midIdx < n && !used.has(midIdx)) {
+        if (tryPickIndex(midIdx)) {
+          pickedAny = true;
+        }
+        break;
+      }
+      if (midStep > n * 2) break;
+    }
+
+    if (!pickedAny) break;
+  }
+
+  return result;
+}
+
+export function getShuffledQuestionsForAttempt(
+  questions: ExamQuestion[],
+  attemptId: string
+): ExamQuestion[] {
+  if (!attemptId) return questions;
+
+  let baseOrder: ExamQuestion[];
+  if (questions.length > 1) {
+    const deToBn = questions.filter((q) => q.direction === 'DE_TO_BN');
+    const bnToDe = questions.filter((q) => q.direction === 'BN_TO_DE');
+    if (deToBn.length > 0 && bnToDe.length > 0 && deToBn.length + bnToDe.length === questions.length) {
+      // Keep alternating German -> Bengali -> German -> Bengali even when shuffled per student
+      const shuffledDe = seededShuffleArray(deToBn, `${attemptId}_de`);
+      const shuffledBn = seededShuffleArray(bnToDe, `${attemptId}_bn`);
+      const interleaved: ExamQuestion[] = [];
+      const maxLen = Math.max(shuffledDe.length, shuffledBn.length);
+      for (let i = 0; i < maxLen; i++) {
+        if (i < shuffledDe.length) interleaved.push(shuffledDe[i]);
+        if (i < shuffledBn.length) interleaved.push(shuffledBn[i]);
+      }
+      baseOrder = interleaved;
+    } else {
+      baseOrder = seededShuffleArray(questions, `${attemptId}_questions`);
+    }
+  } else {
+    baseOrder = [...questions];
+  }
+
+  return baseOrder.map((q, idx) => ({
+    ...q,
+    prompt:
+      q.direction === 'MATCH'
+        ? q.prompt.replace(/^Match Set \d+:/i, `Match Set ${idx + 1}:`)
+        : q.prompt,
+    options: q.options ? seededShuffleArray(q.options, `${attemptId}::q${idx}::${q.id}::opt`) : q.options,
+    leftItems: q.leftItems
+      ? seededShuffleArray(q.leftItems, `${attemptId}_${q.id}_left`)
+      : q.leftItems,
+    rightItems: q.rightItems
+      ? seededShuffleArray(q.rightItems, `${attemptId}_${q.id}_right`)
+      : q.rightItems,
+  }));
 }
 
 export function getRankEmoji(rank: number): string {
@@ -376,14 +510,30 @@ export async function buildExamQuestionsFromVocab(params: {
   examId: string;
   examType: ExamType;
   vocabPool: VocabularyWord[];
+  allVocabPool?: VocabularyWord[];
   questionCount: number;
   pointsPerQuestion: number;
+  shuffleQuestions?: boolean;
+  difficulty?: ExamDifficulty;
 }): Promise<{ questions: ExamQuestion[]; solutions: ExamSolution['answers'] }> {
-  const { examId, examType, vocabPool, questionCount, pointsPerQuestion } = params;
+  const {
+    examId,
+    examType,
+    vocabPool,
+    allVocabPool,
+    questionCount,
+    pointsPerQuestion,
+    shuffleQuestions,
+    difficulty = 'MEDIUM',
+  } = params;
   const clampedCount = Math.max(1, Math.min(200, Math.floor(questionCount)));
-  const selected = shuffleArray(vocabPool).slice(0, Math.min(clampedCount, vocabPool.length));
+  const targetCount = Math.min(clampedCount, vocabPool.length);
+  const selected = shuffleQuestions
+    ? shuffleArray(vocabPool).slice(0, targetCount)
+    : selectFrontBackMiddleSerial(vocabPool, targetCount);
   const questions: ExamQuestion[] = [];
   const solutions: ExamSolution['answers'] = {};
+  const mcqSlotPositions = examType === 'MCQ' ? generateNonPatternedSlotIndices(selected.length) : [];
 
   if (examType === 'MATCHING') {
     const groupSize = 4;
@@ -424,37 +574,42 @@ export async function buildExamQuestionsFromVocab(params: {
 
     if (examType === 'MCQ') {
       const deToBn = i % 2 === 0;
-      const distractorPool = shuffleArray(vocabPool.filter((other) => other.id !== w.id)).slice(0, 3);
+      const direction = deToBn ? 'DE_TO_BN' : 'BN_TO_DE';
+      const { options, correctAnswer } = buildMcqOptionsForWord({
+        word: w,
+        direction,
+        difficulty,
+        vocabPool,
+        allVocabPool,
+        targetSlotIndex: mcqSlotPositions[i] ?? Math.floor(Math.random() * 4),
+      });
+
       if (deToBn) {
-        const options = shuffleArray([w.bengali, ...distractorPool.map((d) => d.bengali)]);
-        while (options.length < 4) options.push('অন্যান্য');
         questions.push({
           id: qId,
           index: i,
           wordId: w.id,
           direction: 'DE_TO_BN',
-          prompt: w.german,
-          subPrompt: 'Select the correct Bengali meaning',
+          prompt: `${w.german} এর বাংলা অর্থ কী?`,
+          subPrompt: 'সঠিক বাংলা অর্থ নির্বাচন করুন',
           options,
           points: pointsPerQuestion,
-          answerHashes: [await hashAnswer(examId, qId, normalizeTranslationAnswer(w.bengali))],
+          answerHashes: [await hashAnswer(examId, qId, normalizeTranslationAnswer(correctAnswer))],
         });
-        solutions[qId] = w.bengali;
+        solutions[qId] = correctAnswer;
       } else {
-        const options = shuffleArray([w.german, ...distractorPool.map((d) => d.german)]);
-        while (options.length < 4) options.push('Beispiel');
         questions.push({
           id: qId,
           index: i,
           wordId: w.id,
           direction: 'BN_TO_DE',
-          prompt: w.bengali,
-          subPrompt: 'Select the correct German word',
+          prompt: `${w.bengali} এর জার্মান শব্দ কোনটি?`,
+          subPrompt: 'সঠিক জার্মান শব্দ নির্বাচন করুন',
           options,
           points: pointsPerQuestion,
-          answerHashes: [await hashAnswer(examId, qId, normalizeTranslationAnswer(w.german))],
+          answerHashes: [await hashAnswer(examId, qId, normalizeTranslationAnswer(correctAnswer))],
         });
-        solutions[qId] = w.german;
+        solutions[qId] = correctAnswer;
       }
     } else if (examType === 'TRANSLATION') {
       const deToBn = i % 2 === 0;

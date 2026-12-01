@@ -162,6 +162,9 @@ export const ExamsCenter: React.FC<ExamsCenterProps> = ({
             <div>
               <p className="text-xs text-[#0f766e] dark:text-[#14b8a6] font-bengali">
                 {typeCfg?.labelEn} · {typeCfg?.labelDe} · {typeCfg?.labelBn}
+                {liveSelectedExam.examType === 'MCQ' && liveSelectedExam.difficulty
+                  ? ` · ${liveSelectedExam.difficulty}`
+                  : ''}
               </p>
               <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 mt-1">
                 {liveSelectedExam.title}

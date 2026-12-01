@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Lock, X, XCircle } from 'lucide-react';
-import { formatDurationTaken } from '../lib/utils';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, CheckCircle2, Clock, Loader2, Lock, X, XCircle } from 'lucide-react';
+import { formatDurationTaken, getShuffledQuestionsForAttempt } from '../lib/utils';
+import { useAiCheckingAttemptIds } from '../services/aiGradingService';
 import { fetchExamSolutions } from '../services/firestoreService';
 import { AnswerCheckMethod, Exam, ExamAttempt, ExamSolution } from '../types';
 
@@ -13,6 +14,15 @@ interface ExamReviewModalProps {
 export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({ attempt, exam, onClose }) => {
   const [solution, setSolution] = useState<ExamSolution | null>(null);
   const [loadingSol, setLoadingSol] = useState(false);
+  const aiCheckingIds = useAiCheckingAttemptIds();
+  const isAiChecking = attempt.status === 'PENDING_REVIEW' && aiCheckingIds.has(attempt.id);
+
+  const displayQuestions = useMemo(() => {
+    if (!exam?.questions) return [];
+    return exam.shuffleQuestions
+      ? getShuffledQuestionsForAttempt(exam.questions, attempt.id)
+      : exam.questions;
+  }, [attempt.id, exam?.questions, exam?.shuffleQuestions]);
 
   const canReviewSolutions = Boolean(exam?.allowAnswerReview && attempt.status !== 'RUNNING');
 
@@ -70,6 +80,28 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({ attempt, exam,
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+          {attempt.status === 'PENDING_REVIEW' && (
+            <div className="p-4 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/30 flex items-start gap-3">
+              {isAiChecking ? (
+                <Loader2 className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5" />
+              ) : (
+                <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-0.5 font-bengali">
+                <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                  {isAiChecking
+                    ? 'AI উত্তর যাচাই করছে — অনুগ্রহ করে অপেক্ষা করুন'
+                    : 'ফলাফল এখনো প্রক্রিয়াধীন রয়েছে (Pending Review)'}
+                </p>
+                <p className="text-xs text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                  {isAiChecking
+                    ? 'আপনার পরীক্ষা সাবমিট হয়েছে। AI যাচাই শেষ হলেই এখানে আপনার মার্কস ও প্রতিটি প্রশ্নের ফলাফল স্বয়ংক্রিয়ভাবে আপডেট হয়ে যাবে।'
+                    : 'ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন। যাচাই সম্পন্ন হলেই চূড়ান্ত মার্কস দেখতে পাবেন।'}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Score & Time Taken Summary Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-lg bg-[#f0fdf9] dark:bg-[#07111a] border border-[#cfeae2] dark:border-[#183044]">
@@ -125,7 +157,7 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({ attempt, exam,
             <p className="text-xs text-slate-500 dark:text-slate-400">Loading answer key...</p>
           )}
 
-          {exam?.questions.map((q, idx) => {
+          {displayQuestions.map((q, idx) => {
             const earned = attempt.questionScores[q.id] ?? 0;
             const fullMarks = earned >= q.points;
             const qFeedback = attempt.questionFeedback?.[q.id];

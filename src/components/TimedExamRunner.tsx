@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Clock, Lock, Send, Sparkles } from 'lucide-react';
+import { CheckCircle2, Clock, Lock, Send } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
 import {
   AiExamGradeMode,
   AiGradeRequestItem,
-  evaluateAnswersWithAi,
+  startBackgroundAiCheckForAttempt,
+  warmUpAiBackend,
 } from '../services/aiGradingService';
 import {
   extractAlternativeMeanings,
   formatCountdown,
+  getShuffledQuestionsForAttempt,
   hashAnswer,
   normalizeSpellingAnswer,
   normalizeTranslationAnswer,
@@ -100,13 +102,26 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
     return map;
   }, [vocabulary]);
 
+  const shuffledQuestions = useMemo(
+    () =>
+      exam.shuffleQuestions
+        ? getShuffledQuestionsForAttempt(exam.questions, attempt.id)
+        : exam.questions,
+    [attempt.id, exam.questions, exam.shuffleQuestions]
+  );
+
+  useEffect(() => {
+    if (exam.examType === 'TRANSLATION' || exam.examType === 'SENTENCE_MAKING') {
+      warmUpAiBackend();
+    }
+  }, [exam.examType]);
+
   const [activeEditQuestionId, setActiveEditQuestionId] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number>(() => {
     const deadlineMs = attempt.deadlineAt?.toMillis ? attempt.deadlineAt.toMillis() : Date.now();
     return Math.max(0, deadlineMs - Date.now());
   });
   const [submitting, setSubmitting] = useState(false);
-  const [submittingPhase, setSubmittingPhase] = useState<'AI_CHECKING' | 'SAVING' | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedLeftId, setSelectedLeftId] = useState<Record<string, string>>({});
@@ -288,7 +303,6 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
       if (submitting || autoSubmittedRef.current) return;
       autoSubmittedRef.current = true;
       setSubmitting(true);
-      setSubmittingPhase(null);
       setErrorMsg(null);
 
       try {
@@ -297,7 +311,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
         const computedFeedback: Record<string, string> = {};
         const computedDecisions: Record<string, AiCheckDecision> = {};
         const computedMethods: Record<string, AnswerCheckMethod> = {};
-        let needsManualReview = false;
+        let hasExistingManualReview = false;
 
         interface PendingAiItem {
           question: ExamQuestion;
@@ -309,7 +323,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
 
         if (!expiredBeforeMount) {
           if (exam.examType === 'SENTENCE_MAKING') {
-            needsManualReview = true;
+            hasExistingManualReview = true;
             for (const q of exam.questions) {
               const ans = currentAnswers[q.id];
               const text = typeof ans === 'string' ? ans.trim() : '';
@@ -322,6 +336,11 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
               }
               const word = vocabById.get(q.wordId);
               if (word) {
+                computedScores[q.id] = 0;
+                computedDecisions[q.id] = 'Review';
+                computedMethods[q.id] = 'AI_SEMANTIC';
+                computedFeedback[q.id] =
+                  'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
                 pendingAiItems.push({
                   question: q,
                   word,
@@ -385,6 +404,11 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
                     }
                   }
 
+                  computedScores[q.id] = 0;
+                  computedDecisions[q.id] = 'Review';
+                  computedMethods[q.id] = 'AI_SEMANTIC';
+                  computedFeedback[q.id] =
+                    'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
                   pendingAiItems.push({
                     question: q,
                     word,
@@ -399,7 +423,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
                   computedMethods[q.id] = 'AI_SEMANTIC';
                   computedFeedback[q.id] =
                     'মূল শব্দটি শব্দভান্ডারে না পাওয়ায় ইনস্ট্রাক্টর রিভিউ প্রয়োজন।';
-                  needsManualReview = true;
+                  hasExistingManualReview = true;
                 }
               } else if (
                 exam.examType === 'TRANSLATION' &&
@@ -412,52 +436,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
           }
         }
 
-        // Step 3: AI Semantic & Grammar Evaluation with rich vocabulary context
-        if (pendingAiItems.length > 0) {
-          setSubmittingPhase('AI_CHECKING');
-
-          const requestItems: AiGradeRequestItem[] = pendingAiItems.map((item) => ({
-            questionId: item.question.id,
-            examMode: item.examMode,
-            germanWord: item.word.german,
-            expectedBengali: item.word.bengali,
-            partOfSpeech: item.word.partOfSpeech,
-            exampleGerman: item.word.exampleSentence,
-            exampleBengali: item.word.exampleSentenceBn,
-            alternativeMeanings: extractAlternativeMeanings(
-              item.question.direction === 'BN_TO_DE' ? item.word.german : item.word.bengali,
-              item.word.acceptedVariants
-            ),
-            studentAnswer: item.studentAnswer,
-          }));
-
-          const { results: allAiResults } = await evaluateAnswersWithAi(requestItems);
-
-          const qMap = new Map(exam.questions.map((q) => [q.id, q]));
-          for (const result of allAiResults) {
-            const q = qMap.get(result.questionId);
-            if (!q) continue;
-            computedMethods[q.id] = 'AI_SEMANTIC';
-            computedDecisions[q.id] = result.decision;
-            computedFeedback[q.id] = result.reasonBn;
-
-            if (exam.examType === 'SENTENCE_MAKING') {
-              // Pre-fill AI-suggested marks (nearest 0.5) while retaining Instructor Review status
-              const suggested = Math.round(q.points * result.scoreRatio * 2) / 2;
-              computedScores[q.id] = Math.max(0, Math.min(q.points, suggested));
-              needsManualReview = true;
-            } else if (result.decision === 'Correct') {
-              computedScores[q.id] = q.points;
-            } else if (result.decision === 'Incorrect') {
-              computedScores[q.id] = 0;
-            } else {
-              computedScores[q.id] = 0;
-              needsManualReview = true;
-            }
-          }
-        }
-
-        setSubmittingPhase('SAVING');
+        const needsManualReview = hasExistingManualReview || pendingAiItems.length > 0;
         const totalObtained =
           Math.round(
             Object.values(computedScores).reduce((s, n) => s + (Number(n) || 0), 0) * 10
@@ -488,11 +467,41 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
           isAutoSubmit: isAuto,
           deadlineExpiredOnServer: expiredBeforeMount,
         });
+
+        if (pendingAiItems.length > 0) {
+          const requestItems: AiGradeRequestItem[] = pendingAiItems.map((item) => ({
+            questionId: item.question.id,
+            examMode: item.examMode,
+            germanWord: item.word.german,
+            expectedBengali: item.word.bengali,
+            partOfSpeech: item.word.partOfSpeech,
+            exampleGerman: item.word.exampleSentence,
+            exampleBengali: item.word.exampleSentenceBn,
+            alternativeMeanings: extractAlternativeMeanings(
+              item.question.direction === 'BN_TO_DE' ? item.word.german : item.word.bengali,
+              item.word.acceptedVariants
+            ),
+            studentAnswer: item.studentAnswer,
+          }));
+
+          startBackgroundAiCheckForAttempt({
+            attemptId: attempt.id,
+            uid: attempt.uid,
+            exam,
+            requestItems,
+            initialScores: computedScores,
+            initialFeedback: computedFeedback,
+            initialDecisions: computedDecisions,
+            initialMethods: computedMethods,
+            hasExistingManualReview,
+            isAutoSubmit: isAuto,
+          });
+        }
+
         onFinished(attempt.id);
       } catch (err) {
         autoSubmittedRef.current = false;
         setSubmitting(false);
-        setSubmittingPhase(null);
         setErrorMsg(err instanceof Error ? err.message : 'Submission failed.');
       }
     },
@@ -607,7 +616,8 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="min-w-0">
             <p className="text-xs text-[#0f766e] dark:text-[#14b8a6]">
-              {exam.examType.replace('_', ' ')} · Single Attempt · Select-Once Lock
+              {exam.examType.replace('_', ' ')}
+              {exam.examType === 'MCQ' && exam.difficulty ? ` (${exam.difficulty})` : ''} · Single Attempt · Select-Once Lock
             </p>
             <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
               {exam.title}
@@ -670,7 +680,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
 
       {/* All Questions List */}
       <div className="space-y-5">
-        {exam.questions.map((q, idx) => {
+        {shuffledQuestions.map((q, idx) => {
           const currentVal = answers[q.id];
           const isQuestionLocked = isLocked || Boolean(lockedIds[q.id]);
           const qHasAnswer = hasNonEmptyAnswer(currentVal);
@@ -689,7 +699,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    Question {idx + 1} of {exam.questions.length} · {q.points} marks
+                    Question {idx + 1} of {shuffledQuestions.length} · {q.points} marks
                   </span>
                   <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 mt-1 font-bengali">
                     {q.prompt}
@@ -950,15 +960,9 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
       {/* Submit Bar */}
       <div className="bg-white dark:bg-[#0c1a27] border border-[#cfeae2] dark:border-[#183044] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-          {submittingPhase === 'AI_CHECKING' ? (
-            <Sparkles className="w-4 h-4 shrink-0 text-[#0f766e] dark:text-[#14b8a6] animate-pulse" />
-          ) : (
-            <Lock className="w-4 h-4 shrink-0 text-[#0f766e] dark:text-[#14b8a6]" />
-          )}
+          <Lock className="w-4 h-4 shrink-0 text-[#0f766e] dark:text-[#14b8a6]" />
           <span className="font-bengali">
-            {submittingPhase === 'AI_CHECKING'
-              ? 'AI দিয়ে বাংলা অর্থ ও সমার্থক শব্দ যাচাই করা হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন...'
-              : 'Once submitted or when the timer reaches 00:00, your single exam attempt is permanently closed.'}
+            Once submitted or when the timer reaches 00:00, your single exam attempt is permanently closed.
           </span>
         </div>
         <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
@@ -977,11 +981,7 @@ export const TimedExamRunner: React.FC<TimedExamRunnerProps> = ({
             className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white transition-all disabled:opacity-60 cursor-pointer"
           >
             <Send className="w-4 h-4" />
-            {submittingPhase === 'AI_CHECKING'
-              ? 'AI Checking...'
-              : submitting
-              ? 'Submitting...'
-              : 'Submit Exam'}
+            {submitting ? 'Submitting...' : 'Submit Exam'}
           </button>
         </div>
       </div>

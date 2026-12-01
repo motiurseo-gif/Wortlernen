@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -131,17 +132,22 @@ const SYSTEM_INSTRUCTION = [
 async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOutput[]> {
   const ai = getGeminiClient();
 
-  const promptPayload = items.map((item) => ({
-    questionId: item.questionId,
-    examMode: item.examMode,
-    germanWord: item.germanWord,
-    expectedBengali: item.expectedBengali,
-    partOfSpeech: item.partOfSpeech || '',
-    exampleGerman: item.exampleGerman || '',
-    exampleBengali: item.exampleBengali || '',
-    alternativeMeanings: item.alternativeMeanings || [],
-    studentAnswer: item.studentAnswer,
-  }));
+  const promptPayload = items.map((item) => {
+    const row: Record<string, unknown> = {
+      questionId: item.questionId,
+      examMode: item.examMode,
+      germanWord: item.germanWord,
+      expectedBengali: item.expectedBengali,
+      studentAnswer: item.studentAnswer,
+    };
+    if (item.partOfSpeech) row.partOfSpeech = item.partOfSpeech;
+    if (item.exampleGerman) row.exampleGerman = item.exampleGerman;
+    if (item.exampleBengali) row.exampleBengali = item.exampleBengali;
+    if (item.alternativeMeanings && item.alternativeMeanings.length > 0) {
+      row.alternativeMeanings = item.alternativeMeanings;
+    }
+    return row;
+  });
 
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -151,7 +157,7 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
         contents: JSON.stringify(promptPayload),
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -297,13 +303,17 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
     }
     next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
   });
 
   app.post('/api/grade-answers', async (req: Request, res: Response) => {
@@ -398,10 +408,15 @@ async function startServer() {
     res.status(404).json({ error: 'API route not found.' });
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -414,7 +429,7 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`WortLernen server listening on http://0.0.0.0:${port}`);
   });
 }

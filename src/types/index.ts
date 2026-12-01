@@ -10,6 +10,8 @@ export type ExamType =
   | 'MATCHING'
   | 'SENTENCE_MAKING';
 
+export type ExamDifficulty = 'EASY' | 'MEDIUM' | 'HARD';
+
 export type AttemptStatus =
   | 'RUNNING'
   | 'SUBMITTED'
@@ -219,6 +221,8 @@ export interface Exam {
   published: boolean;
   enabled: boolean;
   allowAnswerReview: boolean;
+  shuffleQuestions?: boolean;
+  difficulty?: ExamDifficulty;
   availableFrom: Timestamp;
   availableUntil: Timestamp;
   questions: ExamQuestion[];

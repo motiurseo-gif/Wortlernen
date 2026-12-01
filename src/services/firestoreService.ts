@@ -34,6 +34,7 @@ import {
   Exam,
   EXAM_TYPE_DEFAULTS,
   ExamAttempt,
+  ExamDifficulty,
   ExamSolution,
   ExamType,
   ExamTypeConfig,
@@ -486,23 +487,30 @@ export async function createExam(params: {
   examType: ExamType;
   selectedBatches: VocabBatch[];
   vocabPool: VocabularyWord[];
+  allVocabPool?: VocabularyWord[];
   questionCount: number;
   pointsPerQuestion: number;
   durationMinutes: number;
   maxAttempts: number;
   published: boolean;
   allowAnswerReview: boolean;
+  shuffleQuestions?: boolean;
+  difficulty?: ExamDifficulty;
   availableFrom: Date;
   availableUntil: Date;
   adminUid: string;
 }): Promise<string> {
   const examId = safeId('exam');
+  const difficulty: ExamDifficulty = params.difficulty || 'MEDIUM';
   const { questions, solutions } = await buildExamQuestionsFromVocab({
     examId,
     examType: params.examType,
     vocabPool: params.vocabPool,
+    allVocabPool: params.allVocabPool,
     questionCount: params.questionCount,
     pointsPerQuestion: params.pointsPerQuestion,
+    shuffleQuestions: Boolean(params.shuffleQuestions),
+    difficulty,
   });
 
   if (questions.length === 0) {
@@ -526,6 +534,7 @@ export async function createExam(params: {
     published: params.published,
     enabled: false, // STRICT RULE: newly created exams ALWAYS default to enabled: false (OFF / Locked)
     allowAnswerReview: params.allowAnswerReview,
+    shuffleQuestions: Boolean(params.shuffleQuestions),
     availableFrom: Timestamp.fromDate(params.availableFrom),
     availableUntil: Timestamp.fromDate(params.availableUntil),
     questions,
@@ -533,6 +542,10 @@ export async function createExam(params: {
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+
+  if (params.examType === 'MCQ') {
+    examPayload.difficulty = difficulty;
+  }
 
   if (params.description?.trim()) {
     examPayload.description = truncate(params.description, BLUEPRINT_LIMITS.EXAM_DESC_MAX);
@@ -565,11 +578,14 @@ export async function updateExam(params: {
   examType: ExamType;
   selectedBatches: VocabBatch[];
   vocabPool: VocabularyWord[];
+  allVocabPool?: VocabularyWord[];
   questionCount: number;
   pointsPerQuestion: number;
   durationMinutes: number;
   published: boolean;
   allowAnswerReview: boolean;
+  shuffleQuestions?: boolean;
+  difficulty?: ExamDifficulty;
   availableFrom: Date;
   availableUntil: Date;
   regenerateQuestions: boolean;
@@ -591,9 +607,13 @@ export async function updateExam(params: {
         )
     )
   );
+  const nextDifficulty: ExamDifficulty = params.difficulty || existingExam.difficulty || 'MEDIUM';
+  const difficultyChanged =
+    params.examType === 'MCQ' && nextDifficulty !== (existingExam.difficulty || 'MEDIUM');
   const rebuildNeeded =
     params.regenerateQuestions ||
     params.examType !== existingExam.examType ||
+    difficultyChanged ||
     !sameBatches ||
     params.questionCount !== existingExam.questionCount ||
     params.pointsPerQuestion !== currentPointsPerUnit;
@@ -608,8 +628,11 @@ export async function updateExam(params: {
       examId: existingExam.id,
       examType: params.examType,
       vocabPool: params.vocabPool,
+      allVocabPool: params.allVocabPool,
       questionCount: params.questionCount,
       pointsPerQuestion: params.pointsPerQuestion,
+      shuffleQuestions: Boolean(params.shuffleQuestions),
+      difficulty: nextDifficulty,
     });
     if (built.questions.length === 0) {
       throw new Error('Selected weekly batches contain no active vocabulary words.');
@@ -632,11 +655,16 @@ export async function updateExam(params: {
     questionCount: nextQuestionCount,
     published: params.published,
     allowAnswerReview: params.allowAnswerReview,
+    shuffleQuestions: Boolean(params.shuffleQuestions),
     availableFrom: Timestamp.fromDate(params.availableFrom),
     availableUntil: Timestamp.fromDate(params.availableUntil),
     questions: nextQuestions,
     updatedAt: serverTimestamp(),
   };
+
+  if (params.examType === 'MCQ') {
+    updatePayload.difficulty = nextDifficulty;
+  }
 
   try {
     if (nextSolutions) {
@@ -1047,6 +1075,66 @@ export async function submitExamAttempt(params: {
   }
 }
 
+export async function finalizeAttemptWithAiResults(params: {
+  attemptId: string;
+  uid: string;
+  totalMarks: number;
+  status: 'SUBMITTED' | 'AUTO_SUBMITTED' | 'PENDING_REVIEW';
+  questionScores: Record<string, number>;
+  questionFeedback: Record<string, string>;
+  aiDecisions: Record<string, AiCheckDecision>;
+  checkingMethods: Record<string, AnswerCheckMethod>;
+}): Promise<void> {
+  const {
+    attemptId,
+    uid,
+    totalMarks,
+    status,
+    questionScores,
+    questionFeedback,
+    aiDecisions,
+    checkingMethods,
+  } = params;
+
+  const obtainedMarks = Object.values(questionScores).reduce((sum, s) => sum + (Number(s) || 0), 0);
+  const clampedMarks = Math.max(0, Math.min(totalMarks, Math.round(obtainedMarks * 10) / 10));
+  const percentage =
+    totalMarks > 0
+      ? Math.min(100, Math.round((clampedMarks / totalMarks) * 1000) / 10)
+      : 0;
+
+  const cleanFeedbackMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(questionFeedback)) {
+    if (v && v.trim()) {
+      cleanFeedbackMap[k] = truncate(v, 300);
+    }
+  }
+
+  try {
+    const updatePayload: Record<string, unknown> = {
+      status,
+      questionScores,
+      questionFeedback: cleanFeedbackMap,
+      obtainedMarks: clampedMarks,
+      percentage,
+      updatedAt: serverTimestamp(),
+    };
+    if (Object.keys(aiDecisions).length > 0) {
+      updatePayload.aiDecisions = aiDecisions;
+    }
+    if (Object.keys(checkingMethods).length > 0) {
+      updatePayload.checkingMethods = checkingMethods;
+    }
+
+    await updateDoc(doc(db, 'examAttempts', attemptId), updatePayload);
+    if (status !== 'PENDING_REVIEW') {
+      await recomputeAndSyncUserStats(uid);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `examAttempts/${attemptId}`);
+  }
+}
+
 export async function gradeSentenceAttempt(params: {
   attempt: ExamAttempt;
   questionScores: Record<string, number>;
@@ -1254,6 +1342,30 @@ export async function clearUserNotifications(uid: string): Promise<void> {
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function clearAllUsersNotifications(): Promise<number> {
+  let notifsSnap;
+  try {
+    notifsSnap = await getDocs(collection(db, 'notifications'));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'notifications');
+  }
+
+  const docs = notifsSnap.docs;
+  if (docs.length === 0) return 0;
+
+  try {
+    const CHUNK = 450;
+    for (let i = 0; i < docs.length; i += CHUNK) {
+      const wb = writeBatch(db);
+      docs.slice(i, i + CHUNK).forEach((d) => wb.delete(d.ref));
+      await wb.commit();
+    }
+    return docs.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'notifications');
   }
 }
 
