@@ -320,8 +320,14 @@ export function startBackgroundAiCheckForAttempt(params: {
         } else if (result.decision === 'Incorrect') {
           nextScores[q.id] = 0;
         } else {
-          nextScores[q.id] = 0;
-          needsManualReview = true;
+          const resolvedCorrect = result.scoreRatio >= 0.5 && result.confidence >= 65;
+          nextDecisions[q.id] = resolvedCorrect ? 'Correct' : 'Incorrect';
+          nextScores[q.id] = resolvedCorrect ? q.points : 0;
+          if (!nextFeedback[q.id]?.trim()) {
+            nextFeedback[q.id] = resolvedCorrect
+              ? 'অর্থ ও ব্যবহার সঠিক হয়েছে।'
+              : 'সঠিক বাংলা/জার্মান উত্তর লেখা হয়নি।';
+          }
         }
       }
 

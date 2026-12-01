@@ -141,11 +141,6 @@ const AppWorkspace: React.FC = () => {
       });
       if (requestItems.length === 0) continue;
 
-      const hasAiPlaceholder = requestItems.some((item) =>
-        (attempt.questionFeedback?.[item.questionId] || '').includes('AI যাচাই চলছে')
-      );
-      if (!hasAiPlaceholder && exam.examType !== 'SENTENCE_MAKING') continue;
-
       warmUpAiBackend();
       resumedAiAttemptIdsRef.current.add(attempt.id);
 

@@ -105,15 +105,16 @@ const SYSTEM_INSTRUCTION = [
   '- ACCEPT both সাধু and চলিত Bengali verb/noun forms if meaning matches and spelling is accurate.',
   '- ACCEPT canonical Bengali Unicode equivalence and historic ি/ী variants like বাড়ি vs বাড়ী.',
   '- REJECT genuine Bengali spelling mistakes (অপ্রয়োজনীয় বানান ভুল গ্রহণ করবে না — mark "Incorrect", scoreRatio 0). Examples of errors to reject: সুপ্রভাদ, শুভ শকাল, ধন্নবাদ, বারি (for বাড়ি), পরাশোনা (for পড়াশোনা), wrong যুক্তাক্ষর/কার. Mention the correct Bengali spelling in reasonBn.',
-  '- REJECT Romanized Banglish (e.g., "shuvo sokal", "bari") or English words when Bengali meaning is expected -> "Incorrect".',
+  '- REJECT Romanized Banglish (e.g., "shuvo sokal", "bari", "pani") or English words (e.g., "good morning", "house") when Bengali meaning is expected -> ALWAYS mark "Incorrect" (scoreRatio 0) and explain in reasonBn that Bengali script is required.',
   '- REJECT factually wrong, opposite, unrelated, or wild-guess meanings -> "Incorrect".',
-  '- Use "Review" ONLY when partially correct, missing a crucial qualifier/negation, or genuinely ambiguous.',
+  '- DECISIVENESS RULE FOR MODE 1: NEVER return "Review" for TRANSLATION_DE_TO_BN. Always decide decisively either "Correct" or "Incorrect".',
   '',
   'MODE 2 — examMode = "TRANSLATION_BN_TO_DE" (Bengali -> German translation):',
   '- STRICT GERMAN ARTICLE RULE: If germanWord includes a definite/indefinite article (der, die, das, ein, eine), the student MUST include the exact matching article (e.g., for "der Montag", writing only "Montag" without "der", or writing "die Montag", MUST be marked "Incorrect" with reasonBn explaining the missing/wrong article).',
   '- ACCEPT valid German synonyms and natural equivalents matching expectedBengali & partOfSpeech (with the right article if it is a noun, e.g., "toll"/"prima" for চমৎকার, "beginnen"/"anfangen" for শুরু করা).',
   '- REJECT genuine German spelling errors or wrong umlauts that corrupt or alter the word (e.g., "schon" vs "schön", "Hous", wrong consonant/vowel) -> "Incorrect" with the corrected German word in reasonBn.',
-  '- REJECT wrong meaning -> "Incorrect".',
+  '- REJECT English, Bengali, Banglish, or wrong meanings when German is expected -> "Incorrect".',
+  '- DECISIVENESS RULE FOR MODE 2: NEVER return "Review" for TRANSLATION_BN_TO_DE. Always decide decisively either "Correct" or "Incorrect".',
   '',
   'MODE 3 — examMode = "SENTENCE_MAKING" (Write a German sentence using germanWord):',
   '- Check 3 criteria: (1) Target word germanWord (or valid conjugated/declined form) is actually used meaningfully; (2) German grammar, V2/verb-final word order, verb conjugation, noun capitalization, articles/cases, and spelling; (3) Sentence makes natural sense.',
@@ -122,10 +123,10 @@ const SYSTEM_INSTRUCTION = [
   '- "Incorrect" (scoreRatio: 0.0): Target word missing/misused, incomprehensible text, or severe grammatical breakdown.',
   '',
   '- GLOBAL RULES:',
-  '- Prefer decisive "Correct" or "Incorrect" whenever the meaning and spelling are clear; reserve "Review" ONLY for genuinely ambiguous or borderline cases.',
+  '- For TRANSLATION_DE_TO_BN and TRANSLATION_BN_TO_DE, you MUST output strictly "Correct" or "Incorrect" (never "Review").',
   '- Provide confidence (integer 0 to 100) reflecting certainty of your evaluation.',
-  '- Provide scoreRatio (number 0.0 to 1.0): 1 for Correct, 0 for Incorrect, and 0 or 0.5 for Review.',
-  '- Provide reasonBn: clear, specific 1-sentence feedback in Bengali (max 160 chars) stating WHY (e.g., সমার্থক শব্দ সঠিক / বানান ভুল: "..." / ব্যাকরণ ও ব্যবহার সঠিক / ক্রিয়া ও আর্টিকেল ঠিক করতে হবে).',
+  '- Provide scoreRatio (number 0.0 to 1.0): 1 for Correct, 0 for Incorrect, and 0.5 for SENTENCE_MAKING Review.',
+  '- Provide reasonBn: clear, specific 1-sentence feedback in Bengali (max 160 chars) stating WHY (e.g., সমার্থক শব্দ সঠিক / বাংলা হরফে উত্তর লিখতে হবে — ইংরেজি বা বাংলিশ গ্রহণযোগ্য নয় / বানান ভুল: "..." / ব্যাকরণ ও ব্যবহার সঠিক).',
   '- Evaluate EVERY item in the input array and preserve exact questionId.',
 ].join('\n');
 
@@ -223,11 +224,6 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
           ? Math.max(0, Math.min(100, Math.round(entry.confidence)))
           : 80;
 
-        // Confidence calibration guardrail: route truly uncertain (<60%) translation verdicts to Instructor Review
-        if (reqItem && reqItem.examMode !== 'SENTENCE_MAKING' && decision !== 'Review' && rawConfidence < 60) {
-          decision = 'Review';
-        }
-
         const rawRatio = typeof entry.scoreRatio === 'number' && Number.isFinite(entry.scoreRatio)
           ? Math.max(0, Math.min(1, entry.scoreRatio))
           : decision === 'Correct'
@@ -235,6 +231,11 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
           : decision === 'Review' && reqItem?.examMode === 'SENTENCE_MAKING'
           ? 0.5
           : 0;
+
+        // Enforce decisive Correct/Incorrect verdict for all Translation modes (no Review limbo)
+        if (reqItem && reqItem.examMode !== 'SENTENCE_MAKING' && decision === 'Review') {
+          decision = rawRatio >= 0.5 && rawConfidence >= 65 ? 'Correct' : 'Incorrect';
+        }
 
         let calibratedRatio = 0;
         if (decision === 'Correct') {
