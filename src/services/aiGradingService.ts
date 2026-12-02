@@ -128,19 +128,37 @@ function sleep(ms: number): Promise<void> {
 
 function formatReadableAiError(err: unknown): string {
   if (err instanceof Error) {
-    const raw = err.message || '';
+    let raw = err.message || '';
     try {
       const parsed = JSON.parse(raw);
       if (parsed?.error) {
-        return String(parsed.error);
+        raw = typeof parsed.error === 'string' ? parsed.error : JSON.stringify(parsed.error);
       }
     } catch {
       // plain string
     }
+    const lower = raw.toLowerCase();
     if (raw.includes('GEMINI_API_KEY')) {
       return 'AI সার্ভারে Gemini API Key কনফিগার করা নেই (GEMINI_API_KEY)।';
     }
-    if (raw.toLowerCase().includes('failed to fetch') || raw.toLowerCase().includes('network')) {
+    if (
+      lower.includes('api_key_invalid') ||
+      lower.includes('api key not valid') ||
+      lower.includes('permission_denied')
+    ) {
+      return 'Render সার্ভারের GEMINI_API_KEY সঠিক নয় বা অনুমতি নেই — অনুগ্রহ করে সঠিক Google AI Studio API Key সেট করুন।';
+    }
+    if (
+      lower.includes('high demand') ||
+      lower.includes('unavailable') ||
+      lower.includes('503')
+    ) {
+      return 'Gemini AI সার্ভারে এখন অতিরিক্ত চাপ থাকায় সাময়িকভাবে রেসপন্স পাওয়া যায়নি। কিছুক্ষণ পর “আবার AI যাচাই করুন” বাটনে ক্লিক করুন।';
+    }
+    if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+      return 'Gemini API-এর ফ্রি কোটা বা রেট লিমিট সাময়িকভাবে পূর্ণ হয়েছে। কয়েক মিনিট পর আবার চেষ্টা করুন।';
+    }
+    if (lower.includes('failed to fetch') || lower.includes('network')) {
       return 'AI ব্যাকএন্ড সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। ইন্টারনেট সংযোগ বা সার্ভার চালু আছে কি না দেখুন।';
     }
     return raw;
@@ -224,7 +242,8 @@ export async function evaluateAnswersWithAi(
         }
 
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
+        const isTransientStatus =
+          res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
 
         if (!contentType.includes('application/json')) {
           if (apiBase && attempt < retryDelays.length) {

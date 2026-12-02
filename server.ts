@@ -176,9 +176,12 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
     return row;
   });
 
-  let activeModel = 'gemini-4-hydrogen';
+  const modelCandidates = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let modelIndex = 0;
   let lastError: unknown;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const retryDelays = [1000, 2000, 3500, 5000];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    const activeModel = modelCandidates[modelIndex] || 'gemini-3.1-flash-lite';
     try {
       const response = await ai.models.generateContent({
         model: activeModel,
@@ -305,12 +308,14 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
       return results;
     } catch (err) {
       lastError = err;
-      if (activeModel === 'gemini-4-hydrogen' && isModelNotFoundError(err)) {
-        activeModel = 'gemini-3.1-flash-lite';
+      const transient = isTransientGeminiError(err);
+      if (modelIndex < modelCandidates.length - 1 && (isModelNotFoundError(err) || transient)) {
+        modelIndex += 1;
+        await sleep(500);
         continue;
       }
-      if (attempt < 3 && isTransientGeminiError(err)) {
-        await sleep(700 * (attempt + 1));
+      if (attempt < retryDelays.length && transient) {
+        await sleep(retryDelays[attempt]);
         continue;
       }
       throw err;
@@ -459,11 +464,14 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    if (process.env.ENABLE_HMR !== 'true') {
+      process.env.DISABLE_HMR = 'true';
+    }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: process.env.ENABLE_HMR === 'true' ? { server: httpServer } : false,
       },
       appType: 'spa',
     });
