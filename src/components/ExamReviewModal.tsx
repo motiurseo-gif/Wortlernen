@@ -1,7 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Loader2, Lock, X, XCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Lock,
+  RotateCw,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
+import { useData } from '../contexts/DataContext';
 import { formatDurationTaken, getShuffledQuestionsForAttempt } from '../lib/utils';
-import { useAiCheckingAttemptIds } from '../services/aiGradingService';
+import {
+  clearAiCheckError,
+  useAiCheckErrors,
+  useAiCheckingAttemptIds,
+} from '../services/aiGradingService';
+import { prepareAndStartAiPublishForAttempt } from '../services/examAutoSubmitService';
 import { fetchExamSolutions } from '../services/firestoreService';
 import { AnswerCheckMethod, Exam, ExamAttempt, ExamSolution } from '../types';
 
@@ -12,10 +29,35 @@ interface ExamReviewModalProps {
 }
 
 export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({ attempt, exam, onClose }) => {
+  const { isAdmin, userProfile } = useAuth();
+  const { vocabulary } = useData();
   const [solution, setSolution] = useState<ExamSolution | null>(null);
   const [loadingSol, setLoadingSol] = useState(false);
   const aiCheckingIds = useAiCheckingAttemptIds();
+  const aiCheckErrors = useAiCheckErrors();
   const isAiChecking = attempt.status === 'PENDING_REVIEW' && aiCheckingIds.has(attempt.id);
+  const aiCheckError = aiCheckErrors[attempt.id];
+
+  const vocabById = useMemo(() => new Map(vocabulary.map((v) => [v.id, v])), [vocabulary]);
+
+  const canRetryAi =
+    attempt.status === 'PENDING_REVIEW' &&
+    !isAiChecking &&
+    Boolean(exam) &&
+    (attempt.examType === 'TRANSLATION' || attempt.examType === 'SENTENCE_MAKING');
+
+  const handleRetryAiPublish = () => {
+    if (!exam) return;
+    if (exam.examType !== 'TRANSLATION' && exam.examType !== 'SENTENCE_MAKING') return;
+    clearAiCheckError(attempt.id);
+    void prepareAndStartAiPublishForAttempt({
+      attempt,
+      exam,
+      vocabById,
+      actorMode: isAdmin ? 'ADMIN' : 'STUDENT',
+      adminUid: isAdmin ? userProfile?.uid : undefined,
+    });
+  };
 
   const displayQuestions = useMemo(() => {
     if (!exam?.questions) return [];
@@ -81,24 +123,60 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({ attempt, exam,
 
         <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
           {attempt.status === 'PENDING_REVIEW' && (
-            <div className="p-4 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/30 flex items-start gap-3">
-              {isAiChecking ? (
-                <Loader2 className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5" />
-              ) : (
-                <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-              )}
-              <div className="space-y-0.5 font-bengali">
-                <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-                  {isAiChecking
-                    ? 'AI উত্তর যাচাই করছে — অনুগ্রহ করে অপেক্ষা করুন'
-                    : 'ফলাফল এখনো প্রক্রিয়াধীন রয়েছে (Pending Review)'}
-                </p>
-                <p className="text-xs text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
-                  {isAiChecking
-                    ? 'আপনার পরীক্ষা সাবমিট হয়েছে। AI যাচাই শেষ হলেই এখানে আপনার মার্কস ও প্রতিটি প্রশ্নের ফলাফল স্বয়ংক্রিয়ভাবে আপডেট হয়ে যাবে।'
-                    : 'ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন। যাচাই সম্পন্ন হলেই চূড়ান্ত মার্কস দেখতে পাবেন।'}
-                </p>
+            <div
+              className={`p-4 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                aiCheckError && !isAiChecking
+                  ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50/90 dark:bg-rose-950/30'
+                  : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/30'
+              }`}
+            >
+              <div className="flex items-start gap-3">
+                {isAiChecking ? (
+                  <Loader2 className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5" />
+                ) : aiCheckError ? (
+                  <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                ) : (
+                  <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5 font-bengali">
+                  <p
+                    className={`text-sm font-semibold ${
+                      aiCheckError && !isAiChecking
+                        ? 'text-rose-900 dark:text-rose-200'
+                        : 'text-amber-900 dark:text-amber-200'
+                    }`}
+                  >
+                    {isAiChecking
+                      ? 'AI উত্তর যাচাই করছে — অনুগ্রহ করে অপেক্ষা করুন'
+                      : aiCheckError
+                      ? 'AI যাচাই ও ফলাফল প্রকাশে সাময়িক সমস্যা হয়েছে'
+                      : 'ফলাফল এখনো প্রক্রিয়াধীন রয়েছে (Pending Review)'}
+                  </p>
+                  <p
+                    className={`text-xs leading-relaxed ${
+                      aiCheckError && !isAiChecking
+                        ? 'text-rose-800/90 dark:text-rose-300/90'
+                        : 'text-amber-800/90 dark:text-amber-300/90'
+                    }`}
+                  >
+                    {isAiChecking
+                      ? 'আপনার পরীক্ষা সাবমিট হয়েছে। AI যাচাই শেষ হলেই এখানে আপনার মার্কস ও প্রতিটি প্রশ্নের ফলাফল স্বয়ংক্রিয়ভাবে আপডেট হয়ে যাবে।'
+                      : aiCheckError ||
+                        'ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন। যাচাই সম্পন্ন হলেই চূড়ান্ত মার্কস দেখতে পাবেন।'}
+                  </p>
+                </div>
               </div>
+
+              {canRetryAi && (
+                <button
+                  type="button"
+                  onClick={handleRetryAiPublish}
+                  className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer font-bengali"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  AI দিয়ে ফলাফল প্রকাশ করুন
+                </button>
+              )}
             </div>
           )}
 

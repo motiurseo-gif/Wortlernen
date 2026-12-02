@@ -14,17 +14,17 @@ import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { DataProvider, useData } from './contexts/DataContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import {
-  buildPendingAiItemsFromAttempt,
-  startBackgroundAiCheckForAttempt,
   useAiCheckingAttemptIds,
-  warmUpAiBackend,
 } from './services/aiGradingService';
-import { submitAttemptWithDeadlineFallback } from './services/examAutoSubmitService';
+import {
+  prepareAndStartAiPublishForAttempt,
+  submitAttemptWithDeadlineFallback,
+} from './services/examAutoSubmitService';
 import { AppView, Exam, ExamAttempt } from './types';
 
 const AppWorkspace: React.FC = () => {
   const { firebaseUser, userProfile, authReady, needsVerification, isAdmin } = useAuth();
-  const { exams, myAttempts, vocabulary } = useData();
+  const { exams, myAttempts, allAttempts, vocabulary, loadingData } = useData();
   const aiCheckingIds = useAiCheckingAttemptIds();
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
@@ -37,7 +37,7 @@ const AppWorkspace: React.FC = () => {
   const [autoSubmitNotice, setAutoSubmitNotice] = useState<string | null>(null);
 
   const autoSubmittedIdsRef = useRef<Set<string>>(new Set());
-  const resumedAiAttemptIdsRef = useRef<Set<string>>(new Set());
+  const autoAiRetryRef = useRef<Map<string, { count: number; lastAt: number }>>(new Map());
 
   const vocabById = useMemo(() => new Map(vocabulary.map((w) => [w.id, w])), [vocabulary]);
 
@@ -117,50 +117,97 @@ const AppWorkspace: React.FC = () => {
     userProfile?.approved,
   ]);
 
-  // Resume interrupted background AI review & publishing for recent PENDING_REVIEW attempts (within Firestore 300s window)
+  // Resume interrupted background AI review & publishing for PENDING_REVIEW attempts (student + admin auto-publish)
   useEffect(() => {
-    if (!firebaseUser || !userProfile?.approved || vocabulary.length === 0) return;
+    if (!firebaseUser || !userProfile?.approved || loadingData) return;
 
     const now = Date.now();
-    const pendingAttempts = myAttempts.filter((a) => a.status === 'PENDING_REVIEW');
-    for (const attempt of pendingAttempts) {
-      if (aiCheckingIds.has(attempt.id)) continue;
-      if (resumedAiAttemptIdsRef.current.has(attempt.id)) continue;
+    const pendingStudent = myAttempts.filter((a) => a.status === 'PENDING_REVIEW');
+    const pendingAdmin = isAdmin
+      ? allAttempts.filter((a) => a.status === 'PENDING_REVIEW' && a.uid !== firebaseUser.uid)
+      : [];
+
+    let earliestAdminDelay: number | null = null;
+    let earliestRetryDelay: number | null = null;
+
+    const triggerIfReady = (attempt: ExamAttempt, actorMode: 'STUDENT' | 'ADMIN') => {
+      if (aiCheckingIds.has(attempt.id)) return;
+      const exam = exams.find((e) => e.id === attempt.examId);
+      if (!exam) return;
+      if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') return;
 
       const submittedMs = attempt.submittedAt?.toMillis?.() || 0;
-      if (!submittedMs || now - submittedMs > 270_000) continue;
+      if (actorMode === 'STUDENT') {
+        if (!submittedMs || now - submittedMs > 84_600_000) return;
+      } else if (submittedMs && now - submittedMs < 12_000) {
+        const waitMs = 12_300 - (now - submittedMs);
+        earliestAdminDelay =
+          earliestAdminDelay === null ? waitMs : Math.min(earliestAdminDelay, waitMs);
+        return;
+      }
 
-      const exam = exams.find((e) => e.id === attempt.examId);
-      if (!exam) continue;
-      if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') continue;
+      const history = autoAiRetryRef.current.get(attempt.id);
+      if (history) {
+        if (history.count >= 3) return;
+        const cooldownLeft = 25_000 - (now - history.lastAt);
+        if (cooldownLeft > 0) {
+          earliestRetryDelay =
+            earliestRetryDelay === null ? cooldownLeft : Math.min(earliestRetryDelay, cooldownLeft);
+          return;
+        }
+      }
 
-      const { requestItems, hasExistingManualReview } = buildPendingAiItemsFromAttempt({
-        exam,
+      autoAiRetryRef.current.set(attempt.id, {
+        count: (history?.count || 0) + 1,
+        lastAt: now,
+      });
+
+      void prepareAndStartAiPublishForAttempt({
         attempt,
-        vocabById,
-      });
-      if (requestItems.length === 0) continue;
-
-      warmUpAiBackend();
-      resumedAiAttemptIdsRef.current.add(attempt.id);
-
-      const deadlineMs = attempt.deadlineAt?.toMillis?.() || 0;
-      const wasAutoSubmit = Boolean(deadlineMs && submittedMs >= deadlineMs - 1000);
-
-      startBackgroundAiCheckForAttempt({
-        attemptId: attempt.id,
-        uid: attempt.uid,
         exam,
-        requestItems,
-        initialScores: attempt.questionScores || {},
-        initialFeedback: attempt.questionFeedback || {},
-        initialDecisions: attempt.aiDecisions || {},
-        initialMethods: attempt.checkingMethods || {},
-        hasExistingManualReview,
-        isAutoSubmit: wasAutoSubmit,
+        vocabById,
+        actorMode,
+        adminUid: actorMode === 'ADMIN' ? userProfile.uid : undefined,
       });
+    };
+
+    pendingStudent.forEach((a) => triggerIfReady(a, isAdmin ? 'ADMIN' : 'STUDENT'));
+    pendingAdmin.forEach((a) => triggerIfReady(a, 'ADMIN'));
+
+    const nextWaitMs =
+      earliestAdminDelay !== null && earliestRetryDelay !== null
+        ? Math.min(earliestAdminDelay, earliestRetryDelay)
+        : earliestAdminDelay ?? earliestRetryDelay;
+
+    if (nextWaitMs !== null && nextWaitMs > 0) {
+      const timer = window.setTimeout(() => {
+        const checkNow = Date.now();
+        pendingStudent.forEach((a) => {
+          const hist = autoAiRetryRef.current.get(a.id);
+          if (hist && hist.count < 3 && checkNow - hist.lastAt >= 24_000 && !aiCheckingIds.has(a.id)) {
+            triggerIfReady(a, isAdmin ? 'ADMIN' : 'STUDENT');
+          }
+        });
+        pendingAdmin.forEach((a) => {
+          if (!aiCheckingIds.has(a.id)) {
+            triggerIfReady(a, 'ADMIN');
+          }
+        });
+      }, nextWaitMs + 100);
+      return () => window.clearTimeout(timer);
     }
-  }, [aiCheckingIds, exams, firebaseUser, myAttempts, userProfile?.approved, vocabById, vocabulary.length]);
+  }, [
+    aiCheckingIds,
+    allAttempts,
+    exams,
+    firebaseUser,
+    isAdmin,
+    loadingData,
+    myAttempts,
+    userProfile?.approved,
+    userProfile?.uid,
+    vocabById,
+  ]);
 
   // Sync URL hash or recover if activeRunner finished
   useEffect(() => {

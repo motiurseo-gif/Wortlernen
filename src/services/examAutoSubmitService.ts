@@ -18,6 +18,7 @@ import {
   AiExamGradeMode,
   AiGradeRequestItem,
   startBackgroundAiCheckForAttempt,
+  warmUpAiBackend,
 } from './aiGradingService';
 import { submitExamAttempt } from './firestoreService';
 
@@ -134,7 +135,7 @@ export async function evaluateFullAttemptAnswers(params: {
   const computedDecisions: Record<string, AiCheckDecision> = {};
   const computedMethods: Record<string, AnswerCheckMethod> = {};
   const pendingAiItems: AiGradeRequestItem[] = [];
-  let hasExistingManualReview = false;
+  const hasExistingManualReview = false;
 
   if (exam.examType === 'SENTENCE_MAKING') {
     for (const q of exam.questions) {
@@ -147,31 +148,32 @@ export async function evaluateFullAttemptAnswers(params: {
         computedFeedback[q.id] = 'কোনো বাক্য লেখা হয়নি।';
         continue;
       }
+
       const word = vocabById.get(q.wordId);
-      if (word) {
-        computedScores[q.id] = 0;
-        computedDecisions[q.id] = 'Review';
-        computedMethods[q.id] = 'AI_SEMANTIC';
-        computedFeedback[q.id] =
-          'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
-        pendingAiItems.push({
-          questionId: q.id,
-          examMode: 'SENTENCE_MAKING',
-          germanWord: word.german,
-          expectedBengali: word.bengali,
-          partOfSpeech: word.partOfSpeech,
-          exampleGerman: word.exampleSentence,
-          exampleBengali: word.exampleSentenceBn,
-          alternativeMeanings: extractAlternativeMeanings(word.german, word.acceptedVariants),
-          studentAnswer: text,
-        });
-      } else {
-        hasExistingManualReview = true;
-        computedScores[q.id] = 0;
-        computedDecisions[q.id] = 'Review';
-        computedMethods[q.id] = 'AI_SEMANTIC';
-        computedFeedback[q.id] = 'ইনস্ট্রাক্টর যাচাইয়ের জন্য পাঠানো হয়েছে।';
-      }
+      const germanWord = word?.german || q.prompt;
+      const expectedBengali =
+        word?.bengali ||
+        q.subPrompt?.replace(/^Meaning:\s*/i, '').split('—')[0]?.trim() ||
+        q.prompt;
+
+      computedScores[q.id] = 0;
+      computedDecisions[q.id] = 'Review';
+      computedMethods[q.id] = 'AI_SEMANTIC';
+      computedFeedback[q.id] =
+        'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
+      pendingAiItems.push({
+        questionId: q.id,
+        examMode: 'SENTENCE_MAKING',
+        germanWord,
+        expectedBengali,
+        partOfSpeech: word?.partOfSpeech,
+        exampleGerman: word?.exampleSentence,
+        exampleBengali: word?.exampleSentenceBn,
+        alternativeMeanings: word
+          ? extractAlternativeMeanings(word.german, word.acceptedVariants)
+          : [],
+        studentAnswer: text,
+      });
     }
   } else {
     for (const q of exam.questions) {
@@ -199,58 +201,65 @@ export async function evaluateFullAttemptAnswers(params: {
         ans.trim().length > 0
       ) {
         const word = vocabById.get(q.wordId);
-        if (word) {
-          if (q.direction === 'BN_TO_DE') {
-            const studentSplit = splitLeadingGermanArticle(normalizeTranslationAnswer(ans));
-            const alternatives = extractAlternativeMeanings(word.german, word.acceptedVariants);
-            const articleMismatch = alternatives
-              .map((alt) => splitLeadingGermanArticle(normalizeTranslationAnswer(alt)))
-              .find(
-                (altSplit) =>
-                  Boolean(altSplit.article) &&
-                  altSplit.core === studentSplit.core &&
-                  altSplit.article !== studentSplit.article
-              );
-            if (articleMismatch && articleMismatch.article) {
-              computedScores[q.id] = 0;
-              computedDecisions[q.id] = 'Incorrect';
-              computedMethods[q.id] = 'EXACT';
-              computedFeedback[q.id] = !studentSplit.article
-                ? `জার্মান Noun-এর আগে সঠিক আর্টিকেল (${articleMismatch.article}) লিখতে হবে।`
-                : `ভুল আর্টিকেল দেওয়া হয়েছে — সঠিক আর্টিকেল হবে "${articleMismatch.article}"।`;
-              continue;
-            }
+        if (word && q.direction === 'BN_TO_DE') {
+          const studentSplit = splitLeadingGermanArticle(normalizeTranslationAnswer(ans));
+          const alternatives = extractAlternativeMeanings(word.german, word.acceptedVariants);
+          const articleMismatch = alternatives
+            .map((alt) => splitLeadingGermanArticle(normalizeTranslationAnswer(alt)))
+            .find(
+              (altSplit) =>
+                Boolean(altSplit.article) &&
+                altSplit.core === studentSplit.core &&
+                altSplit.article !== studentSplit.article
+            );
+          if (articleMismatch && articleMismatch.article) {
+            computedScores[q.id] = 0;
+            computedDecisions[q.id] = 'Incorrect';
+            computedMethods[q.id] = 'EXACT';
+            computedFeedback[q.id] = !studentSplit.article
+              ? `জার্মান Noun-এর আগে সঠিক আর্টিকেল (${articleMismatch.article}) লিখতে হবে।`
+              : `ভুল আর্টিকেল দেওয়া হয়েছে — সঠিক আর্টিকেল হবে "${articleMismatch.article}"।`;
+            continue;
           }
-
-          computedScores[q.id] = 0;
-          computedDecisions[q.id] = 'Review';
-          computedMethods[q.id] = 'AI_SEMANTIC';
-          computedFeedback[q.id] =
-            'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
-
-          const examMode: AiExamGradeMode =
-            q.direction === 'BN_TO_DE' ? 'TRANSLATION_BN_TO_DE' : 'TRANSLATION_DE_TO_BN';
-
-          pendingAiItems.push({
-            questionId: q.id,
-            examMode,
-            germanWord: word.german,
-            expectedBengali: word.bengali,
-            partOfSpeech: word.partOfSpeech,
-            exampleGerman: word.exampleSentence,
-            exampleBengali: word.exampleSentenceBn,
-            alternativeMeanings: extractAlternativeMeanings(
-              q.direction === 'BN_TO_DE' ? word.german : word.bengali,
-              word.acceptedVariants
-            ),
-            studentAnswer: ans.trim(),
-          });
-        } else {
-          computedDecisions[q.id] = 'Review';
-          computedMethods[q.id] = 'AI_SEMANTIC';
-          computedFeedback[q.id] = 'মূল শব্দটি শব্দভান্ডারে না পাওয়ায় ইনস্ট্রাক্টর রিভিউ প্রয়োজন।';
-          hasExistingManualReview = true;
         }
+
+        computedScores[q.id] = 0;
+        computedDecisions[q.id] = 'Review';
+        computedMethods[q.id] = 'AI_SEMANTIC';
+        computedFeedback[q.id] =
+          'AI যাচাই চলছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।';
+
+        const examMode: AiExamGradeMode =
+          q.direction === 'BN_TO_DE' ? 'TRANSLATION_BN_TO_DE' : 'TRANSLATION_DE_TO_BN';
+
+        const germanWord =
+          word?.german ||
+          (examMode === 'TRANSLATION_BN_TO_DE'
+            ? '(Translate accurately from expectedBengali into German with proper article)'
+            : q.prompt);
+
+        const expectedBengali =
+          word?.bengali ||
+          (examMode === 'TRANSLATION_BN_TO_DE'
+            ? q.prompt
+            : '(Derive standard Bengali meaning from germanWord)');
+
+        pendingAiItems.push({
+          questionId: q.id,
+          examMode,
+          germanWord,
+          expectedBengali,
+          partOfSpeech: word?.partOfSpeech,
+          exampleGerman: word?.exampleSentence,
+          exampleBengali: word?.exampleSentenceBn,
+          alternativeMeanings: word
+            ? extractAlternativeMeanings(
+                q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+                word.acceptedVariants
+              )
+            : [],
+          studentAnswer: ans.trim(),
+        });
       } else if (
         exam.examType === 'TRANSLATION' &&
         (!ans || (typeof ans === 'string' && !ans.trim()))
@@ -279,6 +288,85 @@ export async function evaluateFullAttemptAnswers(params: {
     answeredCount,
     obtainedMarks,
   };
+}
+
+export async function prepareAndStartAiPublishForAttempt(params: {
+  attempt: ExamAttempt;
+  exam: Exam;
+  vocabById: Map<string, VocabularyWord>;
+  actorMode: 'STUDENT' | 'ADMIN';
+  adminUid?: string;
+}): Promise<void> {
+  const { attempt, exam, vocabById, actorMode, adminUid } = params;
+  if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') {
+    return;
+  }
+
+  const evaluated = await evaluateFullAttemptAnswers({
+    exam,
+    answers: attempt.answers || {},
+    initialScores: attempt.questionScores || {},
+    vocabById,
+  });
+
+  // Preserve any already-finalized question evaluations (e.g. partial prior AI/manual checks)
+  const mergedScores: Record<string, number> = { ...evaluated.questionScores };
+  const mergedFeedback: Record<string, string> = { ...evaluated.questionFeedback };
+  const mergedDecisions: Record<string, AiCheckDecision> = { ...evaluated.aiDecisions };
+  const mergedMethods: Record<string, AnswerCheckMethod> = { ...evaluated.checkingMethods };
+  const filteredPending: AiGradeRequestItem[] = [];
+  const pendingByQId = new Map(evaluated.pendingAiItems.map((it) => [it.questionId, it]));
+
+  for (const q of exam.questions) {
+    const existingDecision = attempt.aiDecisions?.[q.id];
+    const existingMethod = attempt.checkingMethods?.[q.id];
+    const existingFeedback = attempt.questionFeedback?.[q.id] || '';
+    const alreadyDecided =
+      existingMethod &&
+      existingDecision &&
+      existingDecision !== 'Review' &&
+      !existingFeedback.includes('AI যাচাই চলছে');
+
+    if (alreadyDecided) {
+      if (attempt.questionScores?.[q.id] !== undefined) {
+        mergedScores[q.id] = attempt.questionScores[q.id];
+      }
+      if (existingFeedback) {
+        mergedFeedback[q.id] = existingFeedback;
+      }
+      mergedDecisions[q.id] = existingDecision;
+      mergedMethods[q.id] = existingMethod;
+    } else {
+      const pending = pendingByQId.get(q.id);
+      if (pending) {
+        filteredPending.push(pending);
+      }
+    }
+  }
+
+  if (filteredPending.length > 0) {
+    warmUpAiBackend();
+  }
+
+  const deadlineMs = attempt.deadlineAt?.toMillis?.() || 0;
+  const submittedMs = attempt.submittedAt?.toMillis?.() || 0;
+  const wasAutoSubmit = Boolean(deadlineMs && submittedMs && submittedMs >= deadlineMs - 1000);
+
+  startBackgroundAiCheckForAttempt({
+    attempt,
+    attemptId: attempt.id,
+    uid: attempt.uid,
+    exam,
+    requestItems: filteredPending,
+    initialScores: mergedScores,
+    initialFeedback: mergedFeedback,
+    initialDecisions: mergedDecisions,
+    initialMethods: mergedMethods,
+    hasExistingManualReview: false,
+    isAutoSubmit: wasAutoSubmit,
+    actorMode,
+    adminUid,
+  });
 }
 
 export async function submitAttemptWithDeadlineFallback(params: {
@@ -344,6 +432,7 @@ export async function submitAttemptWithDeadlineFallback(params: {
 
   if (evaluated.pendingAiItems.length > 0) {
     startBackgroundAiCheckForAttempt({
+      attempt,
       attemptId: attempt.id,
       uid: attempt.uid,
       exam,
@@ -354,6 +443,7 @@ export async function submitAttemptWithDeadlineFallback(params: {
       initialMethods: evaluated.checkingMethods,
       hasExistingManualReview: evaluated.hasExistingManualReview,
       isAutoSubmit,
+      actorMode: 'STUDENT',
     });
   }
 }

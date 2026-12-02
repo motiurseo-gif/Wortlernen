@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { auth } from '../lib/firebase';
 import { extractAlternativeMeanings } from '../lib/utils';
 import { AiCheckDecision, AnswerCheckMethod, Exam, ExamAttempt, VocabularyWord } from '../types';
-import { finalizeAttemptWithAiResults } from './firestoreService';
+import { finalizeAttemptWithAiResults, gradeSentenceAttempt } from './firestoreService';
 
 export type AiExamGradeMode =
   | 'TRANSLATION_DE_TO_BN'
@@ -37,8 +37,26 @@ export interface AiGradeBatchResult {
 const activeCheckingAttemptIds = new Set<string>();
 const checkingListeners = new Set<() => void>();
 
+const aiCheckErrors = new Map<string, string>();
+const errorListeners = new Set<() => void>();
+
 function notifyCheckingListeners() {
   checkingListeners.forEach((cb) => cb());
+}
+
+function notifyErrorListeners() {
+  errorListeners.forEach((cb) => cb());
+}
+
+export function clearAiCheckError(attemptId: string): void {
+  if (aiCheckErrors.delete(attemptId)) {
+    notifyErrorListeners();
+  }
+}
+
+function setAiCheckError(attemptId: string, message: string): void {
+  aiCheckErrors.set(attemptId, message);
+  notifyErrorListeners();
 }
 
 export function useAiCheckingAttemptIds(): Set<string> {
@@ -52,6 +70,23 @@ export function useAiCheckingAttemptIds(): Set<string> {
     sync();
     return () => {
       checkingListeners.delete(sync);
+    };
+  }, []);
+
+  return snapshot;
+}
+
+export function useAiCheckErrors(): Record<string, string> {
+  const [snapshot, setSnapshot] = useState<Record<string, string>>(() =>
+    Object.fromEntries(aiCheckErrors.entries())
+  );
+
+  useEffect(() => {
+    const sync = () => setSnapshot(Object.fromEntries(aiCheckErrors.entries()));
+    errorListeners.add(sync);
+    sync();
+    return () => {
+      errorListeners.delete(sync);
     };
   }, []);
 
@@ -80,7 +115,7 @@ let lastWarmupAt = 0;
 
 export function warmUpAiBackend(): void {
   const now = Date.now();
-  if (now - lastWarmupAt < 60_000) return;
+  if (now - lastWarmupAt < 45_000) return;
   lastWarmupAt = now;
   const apiBase = getApiBaseUrl();
   if (!apiBase && typeof window === 'undefined') return;
@@ -91,6 +126,56 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function formatReadableAiError(err: unknown): string {
+  if (err instanceof Error) {
+    const raw = err.message || '';
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) {
+        return String(parsed.error);
+      }
+    } catch {
+      // plain string
+    }
+    if (raw.includes('GEMINI_API_KEY')) {
+      return 'AI সার্ভারে Gemini API Key কনফিগার করা নেই (GEMINI_API_KEY)।';
+    }
+    if (raw.toLowerCase().includes('failed to fetch') || raw.toLowerCase().includes('network')) {
+      return 'AI ব্যাকএন্ড সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। ইন্টারনেট সংযোগ বা সার্ভার চালু আছে কি না দেখুন।';
+    }
+    return raw;
+  }
+  return 'AI ফলাফল যাচাই ও প্রকাশ করতে সমস্যা হয়েছে।';
+}
+
+async function ensureAiBackendAwake(apiBase: string): Promise<void> {
+  if (!apiBase) return;
+  const maxWaitMs = 50_000;
+  const start = Date.now();
+
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      const res = await fetch(`${apiBase}/api/health`, { method: 'GET' });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          aiConfigured?: boolean;
+        };
+        if (data.aiConfigured === false) {
+          throw new Error('GEMINI_API_KEY is not configured on the AI backend server.');
+        }
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('GEMINI_API_KEY')) {
+        throw err;
+      }
+    }
+    await sleep(3000);
+  }
+}
+
 export async function evaluateAnswersWithAi(
   items: AiGradeRequestItem[]
 ): Promise<AiGradeBatchResult> {
@@ -98,12 +183,14 @@ export async function evaluateAnswersWithAi(
     return { results: [], staticFallback: false };
   }
 
-  const idToken = await auth.currentUser?.getIdToken();
+  let idToken = await auth.currentUser?.getIdToken();
   if (!idToken) {
     throw new Error('Authentication session expired. Please sign in again.');
   }
 
   const apiBase = getApiBaseUrl();
+  await ensureAiBackendAwake(apiBase);
+
   const gradeEndpoint = `${apiBase}/api/grade-answers`;
 
   const CHUNK_SIZE = 10;
@@ -115,8 +202,9 @@ export async function evaluateAnswersWithAi(
   let usedStaticFallback = false;
 
   const runChunk = async (chunk: AiGradeRequestItem[]): Promise<AiGradeResponseItem[]> => {
-    const retryDelays = [2500, 5000, 8000];
+    const retryDelays = [2500, 5000, 8000, 12000, 15000];
     let lastErr: unknown;
+    let refreshedTokenOnce = false;
 
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
@@ -128,6 +216,12 @@ export async function evaluateAnswersWithAi(
           },
           body: JSON.stringify({ items: chunk }),
         });
+
+        if (res.status === 401 && !refreshedTokenOnce && auth.currentUser) {
+          refreshedTokenOnce = true;
+          idToken = await auth.currentUser.getIdToken(true);
+          continue;
+        }
 
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
@@ -170,7 +264,8 @@ export async function evaluateAnswersWithAi(
           err instanceof TypeError ||
           msg.includes('failed to fetch') ||
           msg.includes('network') ||
-          msg.includes('load failed');
+          msg.includes('load failed') ||
+          msg.includes('aborted');
 
         if (isNetworkError && attempt < retryDelays.length) {
           if (apiBase) {
@@ -187,8 +282,8 @@ export async function evaluateAnswersWithAi(
   };
 
   const allResults: AiGradeResponseItem[] = [];
-  for (let i = 0; i < chunks.length; i += 4) {
-    const group = chunks.slice(i, i + 4);
+  for (let i = 0; i < chunks.length; i += 2) {
+    const group = chunks.slice(i, i + 2);
     const batchResults = await Promise.all(group.map((c) => runChunk(c)));
     batchResults.forEach((list) => allResults.push(...list));
   }
@@ -206,10 +301,9 @@ export function buildPendingAiItemsFromAttempt(params: {
 }): { requestItems: AiGradeRequestItem[]; hasExistingManualReview: boolean } {
   const { exam, attempt, vocabById } = params;
   const requestItems: AiGradeRequestItem[] = [];
-  let hasExistingManualReview = false;
 
   if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') {
-    return { requestItems, hasExistingManualReview };
+    return { requestItems, hasExistingManualReview: false };
   }
 
   for (const q of exam.questions) {
@@ -222,16 +316,14 @@ export function buildPendingAiItemsFromAttempt(params: {
     const feedback = attempt.questionFeedback?.[q.id] || '';
     const needsAiCheck =
       exam.examType === 'SENTENCE_MAKING'
-        ? decision === 'Review' || feedback.includes('AI যাচাই চলছে') || !decision
-        : method === 'AI_SEMANTIC' && (decision === 'Review' || feedback.includes('AI যাচাই চলছে'));
+        ? decision === 'Review' || feedback.includes('AI যাচাই চলছে') || !decision || !method
+        : (method !== 'EXACT' && method !== 'ALTERNATIVE' && !decision) ||
+          decision === 'Review' ||
+          feedback.includes('AI যাচাই চলছে');
 
     if (!needsAiCheck) continue;
 
     const word = vocabById.get(q.wordId);
-    if (!word) {
-      hasExistingManualReview = true;
-      continue;
-    }
 
     const examMode: AiExamGradeMode =
       exam.examType === 'SENTENCE_MAKING'
@@ -240,26 +332,43 @@ export function buildPendingAiItemsFromAttempt(params: {
         ? 'TRANSLATION_BN_TO_DE'
         : 'TRANSLATION_DE_TO_BN';
 
+    const germanWord =
+      word?.german ||
+      (examMode === 'TRANSLATION_BN_TO_DE'
+        ? '(Translate accurately from expectedBengali into German with proper article)'
+        : q.prompt);
+
+    const expectedBengali =
+      word?.bengali ||
+      (examMode === 'SENTENCE_MAKING'
+        ? q.subPrompt?.replace(/^Meaning:\s*/i, '').split('—')[0]?.trim() || q.prompt
+        : examMode === 'TRANSLATION_BN_TO_DE'
+        ? q.prompt
+        : '(Derive standard Bengali meaning from germanWord)');
+
     requestItems.push({
       questionId: q.id,
       examMode,
-      germanWord: word.german,
-      expectedBengali: word.bengali,
-      partOfSpeech: word.partOfSpeech,
-      exampleGerman: word.exampleSentence,
-      exampleBengali: word.exampleSentenceBn,
-      alternativeMeanings: extractAlternativeMeanings(
-        q.direction === 'BN_TO_DE' ? word.german : word.bengali,
-        word.acceptedVariants
-      ),
+      germanWord,
+      expectedBengali,
+      partOfSpeech: word?.partOfSpeech,
+      exampleGerman: word?.exampleSentence,
+      exampleBengali: word?.exampleSentenceBn,
+      alternativeMeanings: word
+        ? extractAlternativeMeanings(
+            q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+            word.acceptedVariants
+          )
+        : [],
       studentAnswer: text,
     });
   }
 
-  return { requestItems, hasExistingManualReview };
+  return { requestItems, hasExistingManualReview: false };
 }
 
 export function startBackgroundAiCheckForAttempt(params: {
+  attempt?: ExamAttempt;
   attemptId: string;
   uid: string;
   exam: Exam;
@@ -270,8 +379,11 @@ export function startBackgroundAiCheckForAttempt(params: {
   initialMethods: Record<string, AnswerCheckMethod>;
   hasExistingManualReview: boolean;
   isAutoSubmit: boolean;
+  actorMode?: 'STUDENT' | 'ADMIN';
+  adminUid?: string;
 }): void {
   const {
+    attempt,
     attemptId,
     uid,
     exam,
@@ -282,74 +394,104 @@ export function startBackgroundAiCheckForAttempt(params: {
     initialMethods,
     hasExistingManualReview,
     isAutoSubmit,
+    actorMode = 'STUDENT',
+    adminUid,
   } = params;
 
-  if (requestItems.length === 0 || activeCheckingAttemptIds.has(attemptId)) {
+  if (activeCheckingAttemptIds.has(attemptId)) {
     return;
   }
 
   activeCheckingAttemptIds.add(attemptId);
+  clearAiCheckError(attemptId);
   notifyCheckingListeners();
 
   void (async () => {
     try {
-      const { results, staticFallback } = await evaluateAnswersWithAi(requestItems);
-      if (staticFallback || results.length === 0) {
-        return;
-      }
-
       const nextScores: Record<string, number> = { ...initialScores };
       const nextFeedback: Record<string, string> = { ...initialFeedback };
       const nextDecisions: Record<string, AiCheckDecision> = { ...initialDecisions };
       const nextMethods: Record<string, AnswerCheckMethod> = { ...initialMethods };
-      let needsManualReview = hasExistingManualReview;
 
-      const qMap = new Map(exam.questions.map((q) => [q.id, q]));
-      for (const result of results) {
-        const q = qMap.get(result.questionId);
-        if (!q) continue;
-        nextMethods[q.id] = 'AI_SEMANTIC';
-        nextDecisions[q.id] = result.decision;
-        nextFeedback[q.id] = result.reasonBn;
+      if (requestItems.length > 0) {
+        const { results, staticFallback } = await evaluateAnswersWithAi(requestItems);
+        if (staticFallback || results.length === 0) {
+          throw new Error(
+            'AI ব্যাকএন্ড সার্ভার (/api/grade-answers) সংযুক্ত করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+          );
+        }
 
-        if (exam.examType === 'SENTENCE_MAKING') {
-          const suggested = Math.round(q.points * result.scoreRatio * 2) / 2;
-          nextScores[q.id] = Math.max(0, Math.min(q.points, suggested));
-        } else if (result.decision === 'Correct') {
-          nextScores[q.id] = q.points;
-        } else if (result.decision === 'Incorrect') {
-          nextScores[q.id] = 0;
-        } else {
-          const resolvedCorrect = result.scoreRatio >= 0.5 && result.confidence >= 65;
-          nextDecisions[q.id] = resolvedCorrect ? 'Correct' : 'Incorrect';
-          nextScores[q.id] = resolvedCorrect ? q.points : 0;
-          if (!nextFeedback[q.id]?.trim()) {
-            nextFeedback[q.id] = resolvedCorrect
-              ? 'অর্থ ও ব্যবহার সঠিক হয়েছে।'
-              : 'সঠিক বাংলা/জার্মান উত্তর লেখা হয়নি।';
+        const qMap = new Map(exam.questions.map((q) => [q.id, q]));
+        for (const result of results) {
+          const q = qMap.get(result.questionId);
+          if (!q) continue;
+          nextMethods[q.id] = 'AI_SEMANTIC';
+          nextDecisions[q.id] = result.decision;
+          nextFeedback[q.id] = result.reasonBn;
+
+          if (exam.examType === 'SENTENCE_MAKING') {
+            const suggested = Math.round(q.points * result.scoreRatio * 2) / 2;
+            nextScores[q.id] = Math.max(0, Math.min(q.points, suggested));
+          } else if (result.decision === 'Correct') {
+            nextScores[q.id] = q.points;
+          } else if (result.decision === 'Incorrect') {
+            nextScores[q.id] = 0;
+          } else {
+            const resolvedCorrect = result.scoreRatio >= 0.5 && result.confidence >= 65;
+            nextDecisions[q.id] = resolvedCorrect ? 'Correct' : 'Incorrect';
+            nextScores[q.id] = resolvedCorrect ? q.points : 0;
+            if (!nextFeedback[q.id]?.trim()) {
+              nextFeedback[q.id] = resolvedCorrect
+                ? 'অর্থ ও ব্যবহার সঠিক হয়েছে।'
+                : 'সঠিক বাংলা/জার্মান উত্তর লেখা হয়নি।';
+            }
           }
         }
       }
 
-      const finalStatus: 'SUBMITTED' | 'AUTO_SUBMITTED' | 'PENDING_REVIEW' =
-        needsManualReview
-          ? 'PENDING_REVIEW'
-          : isAutoSubmit
-          ? 'AUTO_SUBMITTED'
-          : 'SUBMITTED';
+      for (const q of exam.questions) {
+        if (nextScores[q.id] === undefined) {
+          nextScores[q.id] = 0;
+        }
+        if (nextDecisions[q.id] === 'Review' && exam.examType === 'TRANSLATION') {
+          nextDecisions[q.id] = (nextScores[q.id] ?? 0) >= q.points ? 'Correct' : 'Incorrect';
+        }
+      }
 
-      await finalizeAttemptWithAiResults({
-        attemptId,
-        uid,
-        totalMarks: exam.totalMarks,
-        status: finalStatus,
-        questionScores: nextScores,
-        questionFeedback: nextFeedback,
-        aiDecisions: nextDecisions,
-        checkingMethods: nextMethods,
-      });
-    } catch {
-      // Keep attempt safely in PENDING_REVIEW so resume watcher or instructor AI Check & Publish can finalize it
+      if (actorMode === 'ADMIN' && adminUid && attempt) {
+        await gradeSentenceAttempt({
+          attempt,
+          questionScores: nextScores,
+          questionFeedback: nextFeedback,
+          aiDecisions: nextDecisions,
+          checkingMethods: nextMethods,
+          adminFeedback: attempt.adminFeedback || '',
+          adminUid,
+        });
+      } else {
+        const finalStatus: 'SUBMITTED' | 'AUTO_SUBMITTED' | 'PENDING_REVIEW' =
+          hasExistingManualReview
+            ? 'PENDING_REVIEW'
+            : isAutoSubmit
+            ? 'AUTO_SUBMITTED'
+            : 'SUBMITTED';
+
+        await finalizeAttemptWithAiResults({
+          attemptId,
+          uid,
+          totalMarks: exam.totalMarks,
+          status: finalStatus,
+          questionScores: nextScores,
+          questionFeedback: nextFeedback,
+          aiDecisions: nextDecisions,
+          checkingMethods: nextMethods,
+        });
+      }
+      clearAiCheckError(attemptId);
+    } catch (err) {
+      const message = formatReadableAiError(err);
+      console.error('Background AI grading failed for attempt:', attemptId, err);
+      setAiCheckError(attemptId, message);
     } finally {
       activeCheckingAttemptIds.delete(attemptId);
       notifyCheckingListeners();

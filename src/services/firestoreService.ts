@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   query,
   serverTimestamp,
   setDoc,
@@ -15,6 +16,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { getApiBaseUrl } from './aiGradingService';
 import {
   buildExamQuestionsFromVocab,
   getDurationSeconds,
@@ -786,23 +788,42 @@ export async function startExamAttempt(params: {
   const attemptId = safeId('att');
   const statusId = `${exam.id}_${user.uid}`;
 
-  // Authoritative server check: prevent retakes or duplicate starts across tabs/devices
-  let statusDocsSnap;
+  // Ensure auth token (especially email_verified claim) is fresh on the Firestore client
+  if (auth.currentUser) {
+    await auth.currentUser.getIdToken(true).catch(() => {});
+    const tokenRes = await auth.currentUser.getIdTokenResult().catch(() => null);
+    if (tokenRes && tokenRes.claims?.email_verified !== true) {
+      throw new Error(
+        'Your email verification session is not active yet. Please verify your email, sign out, and sign in again.'
+      );
+    }
+  }
+
+  // Authoritative server checks: prevent stale cache, race conditions, or cryptic rule errors
+  let freshExamSnap;
+  let freshUserSnap;
+  let freshStatusSnap;
   let existingAttemptsSnap;
   try {
-    [statusDocsSnap, existingAttemptsSnap] = await Promise.all([
-      getDocs(
-        query(
-          collection(db, 'examUserStatus'),
-          where('uid', '==', user.uid),
-          where('examId', '==', exam.id)
-        )
+    [freshExamSnap, freshUserSnap, freshStatusSnap, existingAttemptsSnap] = await Promise.all([
+      getDocFromServer(doc(db, 'exams', exam.id)).catch(() => getDoc(doc(db, 'exams', exam.id))),
+      getDocFromServer(doc(db, 'users', user.uid)).catch(() => getDoc(doc(db, 'users', user.uid))),
+      getDocFromServer(doc(db, 'examUserStatus', statusId)).catch(() =>
+        getDoc(doc(db, 'examUserStatus', statusId))
       ),
-      getDocs(
+      getDocsFromServer(
         query(
           collection(db, 'examAttempts'),
           where('examId', '==', exam.id),
           where('uid', '==', user.uid)
+        )
+      ).catch(() =>
+        getDocs(
+          query(
+            collection(db, 'examAttempts'),
+            where('examId', '==', exam.id),
+            where('uid', '==', user.uid)
+          )
         )
       ),
     ]);
@@ -816,36 +837,99 @@ export async function startExamAttempt(params: {
     return runningAttempt;
   }
 
-  const serverStatus = !statusDocsSnap.empty
-    ? (statusDocsSnap.docs[0].data() as ExamUserStatus)
+  const serverStatus = freshStatusSnap.exists()
+    ? (freshStatusSnap.data() as ExamUserStatus)
     : existingStatus;
-  if (attemptsList.length > 0 || serverStatus?.completed || (serverStatus?.attemptsUsed || 0) >= 1) {
-    throw new Error('You have already submitted this examination. Each exam can only be taken once.');
+  if (
+    freshStatusSnap.exists() ||
+    attemptsList.length > 0 ||
+    serverStatus?.completed ||
+    (serverStatus?.attemptsUsed || 0) >= 1
+  ) {
+    throw new Error(
+      'You have already started or submitted this examination. Each exam can only be taken once (ask Admin to reset your attempt if needed).'
+    );
   }
 
-  // Anchor deadline to Firestore server time so skewed device clocks never trigger rules denial
-  let serverNowMs = Date.now();
+  if (!freshUserSnap.exists() || freshUserSnap.data()?.approved !== true) {
+    throw new Error(
+      'Your account is suspended or not yet synced. Please sign out and sign in again, or contact Admin.'
+    );
+  }
+
+  if (!freshExamSnap.exists()) {
+    throw new Error('This examination is no longer available.');
+  }
+  const liveExam = freshExamSnap.data() as Exam;
+  if (!liveExam.published || !liveExam.enabled) {
+    throw new Error('Locked — Admin has turned this exam OFF or unpublished it.');
+  }
+
+  const typeCfgSnap = await getDocFromServer(doc(db, 'examTypeConfigs', liveExam.examType)).catch(
+    () => getDoc(doc(db, 'examTypeConfigs', liveExam.examType))
+  );
+  if (typeCfgSnap.exists() && (typeCfgSnap.data() as ExamTypeConfig).enabled === false) {
+    throw new Error(`Locked — ${liveExam.examType.replace('_', ' ')} mode is turned OFF by Admin.`);
+  }
+
+  // Anchor deadline to Firestore server time so skewed phone clocks never trigger rules denial
+  let serverNowMs: number | null = null;
   try {
     const userRef = doc(db, 'users', user.uid);
     await updateDoc(userRef, { updatedAt: serverTimestamp() });
-    const freshUserSnap = await getDocFromServer(userRef);
-    const serverTs = freshUserSnap.data()?.updatedAt?.toMillis?.();
+    const stampedUserSnap = await getDocFromServer(userRef);
+    const serverTs = stampedUserSnap.data()?.updatedAt?.toMillis?.();
     if (typeof serverTs === 'number' && serverTs > 0) {
       serverNowMs = serverTs;
     }
   } catch {
-    serverNowMs = Date.now();
+    serverNowMs = null;
   }
 
-  const deadlineTs = Timestamp.fromMillis(serverNowMs + exam.durationMinutes * 60 * 1000);
+  if (serverNowMs === null) {
+    try {
+      const apiBase = getApiBaseUrl();
+      const healthUrl = apiBase ? `${apiBase}/api/health` : '/api/health';
+      const resp = await fetch(healthUrl, { method: 'GET' });
+      const dateHeader = resp.headers.get('date');
+      if (dateHeader) {
+        const parsedMs = Date.parse(dateHeader);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          serverNowMs = parsedMs;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  const effectiveNowMs = serverNowMs ?? Date.now();
+  const fromMs = liveExam.availableFrom?.toMillis?.() || 0;
+  const untilMs = liveExam.availableUntil?.toMillis?.() || 0;
+  if ((fromMs && effectiveNowMs < fromMs) || (untilMs && effectiveNowMs > untilMs)) {
+    throw new Error(
+      'This examination schedule window is closed or not open yet on the server. Ask Admin to extend/re-toggle Start ON, and make sure your phone Date & Time is set to Automatic.'
+    );
+  }
+
+  const deadlineTs = Timestamp.fromMillis(effectiveNowMs + liveExam.durationMinutes * 60 * 1000);
+  const freshUserProfile = freshUserSnap.data() as UserProfile;
+  const safeUserName =
+    truncate(
+      (freshUserProfile.displayName || user.displayName || '').trim() ||
+        (user.email || '').split('@')[0] ||
+        'DeutschLab Learner',
+      BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
+    ) || 'Learner';
+  const safeExamTitle = truncate(liveExam.title || exam.title || 'Exam', BLUEPRINT_LIMITS.EXAM_TITLE_MAX) || 'Exam';
 
   const attemptPayload = {
     id: attemptId,
-    examId: exam.id,
-    examTitle: truncate(exam.title, BLUEPRINT_LIMITS.EXAM_TITLE_MAX),
-    examType: exam.examType,
+    examId: liveExam.id,
+    examTitle: safeExamTitle,
+    examType: liveExam.examType,
     uid: user.uid,
-    userName: truncate(user.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX),
+    userName: safeUserName,
     attemptNumber: 1,
     status: 'RUNNING' as AttemptStatus,
     startedAt: serverTimestamp(),
@@ -854,16 +938,16 @@ export async function startExamAttempt(params: {
     questionScores: {},
     questionFeedback: {},
     answeredCount: 0,
-    totalQuestions: exam.questionCount,
+    totalQuestions: liveExam.questionCount,
     obtainedMarks: 0,
-    totalMarks: exam.totalMarks,
+    totalMarks: liveExam.totalMarks,
     percentage: 0,
     updatedAt: serverTimestamp(),
   };
 
   const statusPayload = {
     id: statusId,
-    examId: exam.id,
+    examId: liveExam.id,
     uid: user.uid,
     attemptsUsed: 1,
     completed: false,
@@ -882,6 +966,12 @@ export async function startExamAttempt(params: {
     );
     return created.data() as ExamAttempt;
   } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied' || (err instanceof Error && err.message.toLowerCase().includes('permission'))) {
+      throw new Error(
+        `Could not start exam due to server permission check (${attemptId}). Check that: (1) phone Date & Time is Automatic, (2) Exam window has not expired on server, and (3) you have not already started this exam.`
+      );
+    }
     handleFirestoreError(err, OperationType.CREATE, `examAttempts/${attemptId}`);
   }
 }
@@ -961,6 +1051,9 @@ export async function recomputeAndSyncUserStats(uid: string): Promise<void> {
     const completedExams = finalized.length;
     const averagePercentage = completedExams > 0 ? Math.round((pctSum / completedExams) * 10) / 10 : 0;
 
+    const lbRef = doc(db, 'leaderboard', uid);
+    const lbSnap = await getDoc(lbRef).catch(() => null);
+
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', uid), {
       totalScore: Math.round(totalScore * 10) / 10,
@@ -970,23 +1063,25 @@ export async function recomputeAndSyncUserStats(uid: string): Promise<void> {
       averagePercentage,
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, 'leaderboard', uid), {
-      totalScore: Math.round(totalScore * 10) / 10,
-      totalPossible: Math.round(totalPossible * 10) / 10,
-      weeklyScore: Math.round(weeklyScore * 10) / 10,
-      weeklyPossible: Math.round(weeklyPossible * 10) / 10,
-      monthlyScore: Math.round(monthlyScore * 10) / 10,
-      monthlyPossible: Math.round(monthlyPossible * 10) / 10,
-      weekKey: currentWeekKey,
-      monthKey: currentMonthKey,
-      completedExams,
-      highestPercentage: Math.round(highestPercentage * 10) / 10,
-      averagePercentage,
-      totalTimeSeconds: Math.max(0, Math.round(totalTimeSeconds)),
-      weeklyTimeSeconds: Math.max(0, Math.round(weeklyTimeSeconds)),
-      monthlyTimeSeconds: Math.max(0, Math.round(monthlyTimeSeconds)),
-      updatedAt: serverTimestamp(),
-    });
+    if (lbSnap && lbSnap.exists()) {
+      batch.update(lbRef, {
+        totalScore: Math.round(totalScore * 10) / 10,
+        totalPossible: Math.round(totalPossible * 10) / 10,
+        weeklyScore: Math.round(weeklyScore * 10) / 10,
+        weeklyPossible: Math.round(weeklyPossible * 10) / 10,
+        monthlyScore: Math.round(monthlyScore * 10) / 10,
+        monthlyPossible: Math.round(monthlyPossible * 10) / 10,
+        weekKey: currentWeekKey,
+        monthKey: currentMonthKey,
+        completedExams,
+        highestPercentage: Math.round(highestPercentage * 10) / 10,
+        averagePercentage,
+        totalTimeSeconds: Math.max(0, Math.round(totalTimeSeconds)),
+        weeklyTimeSeconds: Math.max(0, Math.round(weeklyTimeSeconds)),
+        monthlyTimeSeconds: Math.max(0, Math.round(monthlyTimeSeconds)),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `leaderboard/${uid}`);
@@ -1009,7 +1104,7 @@ export async function submitExamAttempt(params: {
 }): Promise<AttemptStatus> {
   const { attempt, exam, isAutoSubmit, deadlineExpiredOnServer } = params;
   const targetStatus: AttemptStatus =
-    exam.examType === 'SENTENCE_MAKING' || params.needsManualReview
+    params.needsManualReview
       ? 'PENDING_REVIEW'
       : isAutoSubmit
       ? 'AUTO_SUBMITTED'
@@ -1111,6 +1206,12 @@ export async function finalizeAttemptWithAiResults(params: {
   }
 
   try {
+    const attemptRef = doc(db, 'examAttempts', attemptId);
+    const liveSnap = await getDocFromServer(attemptRef).catch(() => getDoc(attemptRef));
+    if (liveSnap.exists() && (liveSnap.data() as ExamAttempt).status !== 'PENDING_REVIEW') {
+      return;
+    }
+
     const updatePayload: Record<string, unknown> = {
       status,
       questionScores,
@@ -1126,7 +1227,7 @@ export async function finalizeAttemptWithAiResults(params: {
       updatePayload.checkingMethods = checkingMethods;
     }
 
-    await updateDoc(doc(db, 'examAttempts', attemptId), updatePayload);
+    await updateDoc(attemptRef, updatePayload);
     if (status !== 'PENDING_REVIEW') {
       await recomputeAndSyncUserStats(uid);
     }

@@ -569,7 +569,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       const text = typeof ans === 'string' ? ans.trim() : '';
       if (!text) continue;
       if (exam.examType !== 'SENTENCE_MAKING' && exam.examType !== 'TRANSLATION') continue;
-      // For translation, focus on items not already Exact/Alternative Correct, or re-check AI/Review items
       const currentMethod = checkingMethodsDraft[q.id] || gradingAttempt.checkingMethods?.[q.id];
       if (
         exam.examType === 'TRANSLATION' &&
@@ -578,7 +577,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         continue;
       }
       const word = vocabulary.find((w) => w.id === q.wordId);
-      if (!word) continue;
 
       const examMode: AiExamGradeMode =
         exam.examType === 'SENTENCE_MAKING'
@@ -587,18 +585,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           ? 'TRANSLATION_BN_TO_DE'
           : 'TRANSLATION_DE_TO_BN';
 
+      const germanWord =
+        word?.german ||
+        (examMode === 'TRANSLATION_BN_TO_DE'
+          ? '(Translate accurately from expectedBengali into German with proper article)'
+          : q.prompt);
+
+      const expectedBengali =
+        word?.bengali ||
+        (examMode === 'SENTENCE_MAKING'
+          ? q.subPrompt?.replace(/^Meaning:\s*/i, '').split('—')[0]?.trim() || q.prompt
+          : examMode === 'TRANSLATION_BN_TO_DE'
+          ? q.prompt
+          : '(Derive standard Bengali meaning from germanWord)');
+
       requestItems.push({
         questionId: q.id,
         examMode,
-        germanWord: word.german,
-        expectedBengali: word.bengali,
-        partOfSpeech: word.partOfSpeech,
-        exampleGerman: word.exampleSentence,
-        exampleBengali: word.exampleSentenceBn,
-        alternativeMeanings: extractAlternativeMeanings(
-          q.direction === 'BN_TO_DE' ? word.german : word.bengali,
-          word.acceptedVariants
-        ),
+        germanWord,
+        expectedBengali,
+        partOfSpeech: word?.partOfSpeech,
+        exampleGerman: word?.exampleSentence,
+        exampleBengali: word?.exampleSentenceBn,
+        alternativeMeanings: word
+          ? extractAlternativeMeanings(
+              q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+              word.acceptedVariants
+            )
+          : [],
         studentAnswer: text,
       });
     }
@@ -710,7 +724,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         continue;
       }
       const word = vocabulary.find((w) => w.id === q.wordId);
-      if (!word) continue;
 
       const examMode: AiExamGradeMode =
         exam.examType === 'SENTENCE_MAKING'
@@ -719,18 +732,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           ? 'TRANSLATION_BN_TO_DE'
           : 'TRANSLATION_DE_TO_BN';
 
+      const germanWord =
+        word?.german ||
+        (examMode === 'TRANSLATION_BN_TO_DE'
+          ? '(Translate accurately from expectedBengali into German with proper article)'
+          : q.prompt);
+
+      const expectedBengali =
+        word?.bengali ||
+        (examMode === 'SENTENCE_MAKING'
+          ? q.subPrompt?.replace(/^Meaning:\s*/i, '').split('—')[0]?.trim() || q.prompt
+          : examMode === 'TRANSLATION_BN_TO_DE'
+          ? q.prompt
+          : '(Derive standard Bengali meaning from germanWord)');
+
       requestItems.push({
         questionId: q.id,
         examMode,
-        germanWord: word.german,
-        expectedBengali: word.bengali,
-        partOfSpeech: word.partOfSpeech,
-        exampleGerman: word.exampleSentence,
-        exampleBengali: word.exampleSentenceBn,
-        alternativeMeanings: extractAlternativeMeanings(
-          q.direction === 'BN_TO_DE' ? word.german : word.bengali,
-          word.acceptedVariants
-        ),
+        germanWord,
+        expectedBengali,
+        partOfSpeech: word?.partOfSpeech,
+        exampleGerman: word?.exampleSentence,
+        exampleBengali: word?.exampleSentenceBn,
+        alternativeMeanings: word
+          ? extractAlternativeMeanings(
+              q.direction === 'BN_TO_DE' ? word.german : word.bengali,
+              word.acceptedVariants
+            )
+          : [],
         studentAnswer: text,
       });
     }

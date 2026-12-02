@@ -1,7 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { Clock, Eye, Loader2, RotateCw } from 'lucide-react';
+import { AlertTriangle, Clock, Eye, Loader2, RotateCw } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 import { useData } from '../contexts/DataContext';
-import { useAiCheckingAttemptIds } from '../services/aiGradingService';
+import {
+  clearAiCheckError,
+  useAiCheckErrors,
+  useAiCheckingAttemptIds,
+} from '../services/aiGradingService';
+import { prepareAndStartAiPublishForAttempt } from '../services/examAutoSubmitService';
 import { formatDurationSeconds, formatDurationTaken, getDurationSeconds } from '../lib/utils';
 import { Exam, ExamAttempt } from '../types';
 import { ExamReviewModal } from './ExamReviewModal';
@@ -13,10 +19,27 @@ interface AttemptsHistoryProps {
 type ResultFilter = 'ALL' | 'COMPLETED' | 'PENDING_REVIEW' | 'RUNNING';
 
 export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttempt }) => {
-  const { myAttempts, exams } = useData();
+  const { isAdmin, userProfile } = useAuth();
+  const { myAttempts, exams, vocabulary } = useData();
   const aiCheckingIds = useAiCheckingAttemptIds();
+  const aiCheckErrors = useAiCheckErrors();
   const [reviewAttemptId, setReviewAttemptId] = useState<string | null>(null);
   const [filter, setFilter] = useState<ResultFilter>('ALL');
+
+  const vocabById = useMemo(() => new Map(vocabulary.map((v) => [v.id, v])), [vocabulary]);
+
+  const handleRetryAiPublish = (att: ExamAttempt, exam?: Exam) => {
+    if (!exam) return;
+    if (exam.examType !== 'TRANSLATION' && exam.examType !== 'SENTENCE_MAKING') return;
+    clearAiCheckError(att.id);
+    void prepareAndStartAiPublishForAttempt({
+      attempt: att,
+      exam,
+      vocabById,
+      actorMode: isAdmin ? 'ADMIN' : 'STUDENT',
+      adminUid: isAdmin ? userProfile?.uid : undefined,
+    });
+  };
 
   const reviewAttempt = useMemo(
     () => (reviewAttemptId ? myAttempts.find((a) => a.id === reviewAttemptId) || null : null),
@@ -31,6 +54,14 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
     () => pendingAttempts.some((a) => aiCheckingIds.has(a.id)),
     [aiCheckingIds, pendingAttempts]
   );
+  const firstPendingError = useMemo(() => {
+    for (const att of pendingAttempts) {
+      if (aiCheckErrors[att.id]) {
+        return { attempt: att, error: aiCheckErrors[att.id] };
+      }
+    }
+    return null;
+  }, [aiCheckErrors, pendingAttempts]);
 
   const summary = useMemo(() => {
     const completed = myAttempts.filter((a) =>
@@ -123,24 +154,64 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
 
       {/* Waiting Notice for Recently Submitted / Pending Exams */}
       {pendingAttempts.length > 0 && (
-        <section className="bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-xl p-4 sm:px-5 flex items-start gap-3">
-          {hasActiveAiCheck ? (
-            <Loader2 className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5" />
-          ) : (
-            <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-          )}
-          <div className="space-y-0.5 font-bengali">
-            <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-              {hasActiveAiCheck
-                ? 'আপনার পরীক্ষা সফলভাবে সাবমিট হয়েছে — AI উত্তর যাচাই করছে!'
-                : 'আপনার পরীক্ষা সাবমিট হয়েছে — চূড়ান্ত ফলাফলের জন্য অনুগ্রহ করে অপেক্ষা করুন।'}
-            </p>
-            <p className="text-xs text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
-              {hasActiveAiCheck
-                ? 'ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন। AI যাচাই শেষ হলেই এই পেজে আপনার মার্কস ও ফলাফল স্বয়ংক্রিয়ভাবে আপডেট হয়ে যাবে।'
-                : 'আপনার উত্তরগুলো বর্তমানে রিভিউ প্রক্রিয়ায় রয়েছে। যাচাই সম্পন্ন হলেই এখানে ফলাফল প্রদর্শিত হবে।'}
-            </p>
+        <section
+          className={`border rounded-xl p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            firstPendingError && !hasActiveAiCheck
+              ? 'bg-rose-50/90 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/70'
+              : 'bg-amber-50/90 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/70'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            {hasActiveAiCheck ? (
+              <Loader2 className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5" />
+            ) : firstPendingError ? (
+              <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            ) : (
+              <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5 font-bengali">
+              <p
+                className={`text-sm font-semibold ${
+                  firstPendingError && !hasActiveAiCheck
+                    ? 'text-rose-900 dark:text-rose-200'
+                    : 'text-amber-900 dark:text-amber-200'
+                }`}
+              >
+                {hasActiveAiCheck
+                  ? 'আপনার পরীক্ষা সফলভাবে সাবমিট হয়েছে — AI উত্তর যাচাই করছে!'
+                  : firstPendingError
+                  ? 'AI ফলাফল যাচাইয়ে সাময়িক সমস্যা হয়েছে'
+                  : 'আপনার পরীক্ষা সাবমিট হয়েছে — চূড়ান্ত ফলাফলের জন্য অনুগ্রহ করে অপেক্ষা করুন।'}
+              </p>
+              <p
+                className={`text-xs leading-relaxed ${
+                  firstPendingError && !hasActiveAiCheck
+                    ? 'text-rose-800/90 dark:text-rose-300/90'
+                    : 'text-amber-800/90 dark:text-amber-300/90'
+                }`}
+              >
+                {hasActiveAiCheck
+                  ? 'ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন। AI যাচাই শেষ হলেই এই পেজে আপনার মার্কস ও ফলাফল স্বয়ংক্রিয়ভাবে আপডেট হয়ে যাবে।'
+                  : firstPendingError
+                  ? firstPendingError.error
+                  : 'আপনার উত্তরগুলো বর্তমানে রিভিউ প্রক্রিয়ায় রয়েছে। যাচাই সম্পন্ন হলেই এখানে ফলাফল প্রদর্শিত হবে।'}
+              </p>
+            </div>
           </div>
+
+          {!hasActiveAiCheck && firstPendingError && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetExam = exams.find((e) => e.id === firstPendingError.attempt.examId);
+                handleRetryAiPublish(firstPendingError.attempt, targetExam);
+              }}
+              className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer font-bengali"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              আবার AI যাচাই করুন
+            </button>
+          )}
         </section>
       )}
 
@@ -193,6 +264,13 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
             <div className="md:hidden divide-y divide-[#e2f4ee] dark:divide-[#132738]">
               {filteredAttempts.map((att) => {
                 const exam = exams.find((e) => e.id === att.examId);
+                const isChecking = aiCheckingIds.has(att.id);
+                const aiErr = aiCheckErrors[att.id];
+                const canRetryAi =
+                  att.status === 'PENDING_REVIEW' &&
+                  !isChecking &&
+                  Boolean(exam) &&
+                  (att.examType === 'TRANSLATION' || att.examType === 'SENTENCE_MAKING');
                 const timeTaken =
                   att.status === 'RUNNING'
                     ? 'In progress'
@@ -220,13 +298,15 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                           att.status === 'GRADED' || att.status === 'SUBMITTED'
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : att.status === 'PENDING_REVIEW'
-                            ? 'text-amber-600 dark:text-amber-400'
+                            ? aiErr && !isChecking
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
                             : att.status === 'RUNNING'
                             ? 'text-[#0f766e] dark:text-[#14b8a6]'
                             : 'text-slate-600 dark:text-slate-300'
                         }`}
                       >
-                        {att.status === 'PENDING_REVIEW' && aiCheckingIds.has(att.id) && (
+                        {att.status === 'PENDING_REVIEW' && isChecking && (
                           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                         )}
                         {formatStatusLabel(att)}
@@ -234,10 +314,18 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                     </div>
 
                     {att.status === 'PENDING_REVIEW' ? (
-                      <div className="px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 font-bengali">
-                        {aiCheckingIds.has(att.id)
-                          ? 'AI উত্তর যাচাই করছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন...'
-                          : 'ফলাফলের জন্য অনুগ্রহ করে অপেক্ষা করুন (Pending Review)...'}
+                      <div
+                        className={`px-3 py-2 rounded-lg border text-xs font-bengali space-y-1.5 ${
+                          aiErr && !isChecking
+                            ? 'bg-rose-50/80 dark:bg-rose-950/30 border-rose-200/80 dark:border-rose-800/60 text-rose-800 dark:text-rose-300'
+                            : 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200/80 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
+                        }`}
+                      >
+                        <p>
+                          {isChecking
+                            ? 'AI উত্তর যাচাই করছে — ফলাফলের জন্য অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন...'
+                            : aiErr || 'ফলাফলের জন্য অনুগ্রহ করে অপেক্ষা করুন (Pending Review)...'}
+                        </p>
                       </div>
                     ) : (
                       <div className="space-y-1.5">
@@ -273,7 +361,17 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                       </span>
                     </div>
 
-                    <div className="pt-1">
+                    <div className="pt-1 flex flex-col gap-2">
+                      {canRetryAi && (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryAiPublish(att, exam)}
+                          className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer font-bengali"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                          AI দিয়ে ফলাফল প্রকাশ করুন
+                        </button>
+                      )}
                       {att.status === 'RUNNING' && exam ? (
                         <button
                           type="button"
@@ -315,6 +413,13 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                 <tbody className="divide-y divide-[#e2f4ee] dark:divide-[#132738] text-sm">
                   {filteredAttempts.map((att) => {
                     const exam = exams.find((e) => e.id === att.examId);
+                    const isChecking = aiCheckingIds.has(att.id);
+                    const aiErr = aiCheckErrors[att.id];
+                    const canRetryAi =
+                      att.status === 'PENDING_REVIEW' &&
+                      !isChecking &&
+                      Boolean(exam) &&
+                      (att.examType === 'TRANSLATION' || att.examType === 'SENTENCE_MAKING');
                     const timeTaken =
                       att.status === 'RUNNING'
                         ? 'In progress'
@@ -346,24 +451,32 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                               att.status === 'GRADED' || att.status === 'SUBMITTED'
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : att.status === 'PENDING_REVIEW'
-                                ? 'text-amber-600 dark:text-amber-400'
+                                ? aiErr && !isChecking
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-600 dark:text-amber-400'
                                 : att.status === 'RUNNING'
                                 ? 'text-[#0f766e] dark:text-[#14b8a6]'
                                 : 'text-slate-600 dark:text-slate-300'
                             }`}
                           >
-                            {att.status === 'PENDING_REVIEW' && aiCheckingIds.has(att.id) && (
+                            {att.status === 'PENDING_REVIEW' && isChecking && (
                               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                             )}
                             {formatStatusLabel(att)}
                           </span>
                         </td>
-                        <td className="py-4 px-5 min-w-[170px]">
+                        <td className="py-4 px-5 min-w-[170px] max-w-[260px]">
                           {att.status === 'PENDING_REVIEW' ? (
-                            <span className="text-xs text-amber-600 dark:text-amber-400 font-medium font-bengali">
-                              {aiCheckingIds.has(att.id)
+                            <span
+                              className={`text-xs font-medium font-bengali block ${
+                                aiErr && !isChecking
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {isChecking
                                 ? 'AI যাচাই চলছে — অপেক্ষা করুন...'
-                                : 'ফলাফলের জন্য অপেক্ষা করুন'}
+                                : aiErr || 'ফলাফলের জন্য অপেক্ষা করুন'}
                             </span>
                           ) : (
                             <div className="space-y-1.5">
@@ -403,25 +516,37 @@ export const AttemptsHistory: React.FC<AttemptsHistoryProps> = ({ onResumeAttemp
                             : '—'}
                         </td>
                         <td className="py-4 px-5 text-right whitespace-nowrap">
-                          {att.status === 'RUNNING' && exam ? (
-                            <button
-                              type="button"
-                              onClick={() => onResumeAttempt(exam, att)}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white cursor-pointer"
-                            >
-                              <RotateCw className="w-3.5 h-3.5" />
-                              Resume
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setReviewAttemptId(att.id)}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#cfeae2] dark:border-[#183044] hover:bg-teal-50/70 dark:hover:bg-[#132738] cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Details
-                            </button>
-                          )}
+                          <div className="inline-flex items-center justify-end gap-2">
+                            {canRetryAi && (
+                              <button
+                                type="button"
+                                onClick={() => handleRetryAiPublish(att, exam)}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer font-bengali"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                                AI প্রকাশ করুন
+                              </button>
+                            )}
+                            {att.status === 'RUNNING' && exam ? (
+                              <button
+                                type="button"
+                                onClick={() => onResumeAttempt(exam, att)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-[#0f766e] to-[#0d9488] hover:from-[#115e59] hover:to-[#0f766e] text-white cursor-pointer"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                                Resume
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setReviewAttemptId(att.id)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#cfeae2] dark:border-[#183044] hover:bg-teal-50/70 dark:hover:bg-[#132738] cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                Details
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );

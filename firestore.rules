@@ -789,13 +789,13 @@ service cloud.firestore {
               'status', 'submittedAt', 'updatedAt'
             ])
           ) ||
-          // Tier 2 Action D: Background AI semantic checking completion within 300s of instant submit
+          // Tier 2 Action D: Background AI semantic checking completion within 24h of instant submit
           (
             isApprovedMember() &&
             existing().uid == request.auth.uid &&
             existing().status == 'PENDING_REVIEW' &&
             'submittedAt' in existing() &&
-            request.time <= existing().submittedAt + duration.value(300, 's') &&
+            request.time <= existing().submittedAt + duration.value(86400, 's') &&
             incoming().submittedAt == existing().submittedAt &&
             incoming().answers == existing().answers &&
             incoming().status in ['SUBMITTED', 'AUTO_SUBMITTED', 'PENDING_REVIEW'] &&

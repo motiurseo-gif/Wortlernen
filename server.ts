@@ -85,10 +85,36 @@ function isValidQuestionId(id: string): boolean {
 
 function isTransientGeminiError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
+  if (err instanceof SyntaxError) return true;
   const maybe = err as { status?: number; message?: string };
-  if (maybe.status === 429 || maybe.status === 503 || maybe.status === 502) return true;
+  if (maybe.status === 429 || maybe.status === 503 || maybe.status === 502 || maybe.status === 500) {
+    return true;
+  }
   const msg = (maybe.message || '').toLowerCase();
-  return msg.includes('429') || msg.includes('503') || msg.includes('temporarily') || msg.includes('unavailable');
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('temporarily') ||
+    msg.includes('unavailable') ||
+    msg.includes('incomplete grading response') ||
+    msg.includes('empty response') ||
+    msg.includes('unexpected response format')
+  );
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const maybe = err as { status?: number; message?: string };
+  if (maybe.status === 404) return true;
+  const msg = (maybe.message || '').toLowerCase();
+  return msg.includes('404') || msg.includes('not_found') || msg.includes('is not found');
+}
+
+function extractJsonArrayText(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenced ? fenced[1].trim() : trimmed;
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -150,15 +176,18 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
     return row;
   });
 
+  let activeModel = 'gemini-4-hydrogen';
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: activeModel,
         contents: JSON.stringify(promptPayload),
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          ...(activeModel === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -193,7 +222,7 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
         },
       });
 
-      const rawText = (response.text ?? '').trim();
+      const rawText = extractJsonArrayText(response.text ?? '');
       if (!rawText) {
         throw new Error('Empty response from Gemini semantic grading service.');
       }
@@ -214,7 +243,8 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
 
       for (const entry of parsed) {
         if (!entry || typeof entry.questionId !== 'string') continue;
-        const reqItem = inputById.get(entry.questionId);
+        const qId = entry.questionId.trim();
+        const reqItem = inputById.get(qId);
         let decision: AiDecision =
           entry.decision === 'Correct' || entry.decision === 'Incorrect' || entry.decision === 'Review'
             ? entry.decision
@@ -253,10 +283,10 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
             ? 'অর্থ ও ব্যবহার সঠিক হয়েছে।'
             : decision === 'Incorrect'
             ? 'অর্থ বা বানান সঠিক নয়।'
-            : 'সঠিকতা যাচাইয়ের জন্য রিভিউতে পাঠানো হয়েছে।';
+            : 'আংশিক সঠিক — ব্যাকরণ ও ব্যবহারের ভিত্তিতে নম্বর দেওয়া হয়েছে।';
 
-        byId.set(entry.questionId, {
-          questionId: entry.questionId,
+        byId.set(qId, {
+          questionId: qId,
           decision,
           confidence: rawConfidence,
           scoreRatio: calibratedRatio,
@@ -275,8 +305,12 @@ async function evaluateWithGemini(items: GradeItemInput[]): Promise<GradedItemOu
       return results;
     } catch (err) {
       lastError = err;
-      if (attempt < 2 && isTransientGeminiError(err)) {
-        await sleep(600 * (attempt + 1));
+      if (activeModel === 'gemini-4-hydrogen' && isModelNotFoundError(err)) {
+        activeModel = 'gemini-3.1-flash-lite';
+        continue;
+      }
+      if (attempt < 3 && isTransientGeminiError(err)) {
+        await sleep(700 * (attempt + 1));
         continue;
       }
       throw err;
@@ -300,7 +334,12 @@ async function startServer() {
 
   app.use('/api', (req: Request, res: Response, next) => {
     const origin = req.headers.origin;
-    if (origin && (allowedOrigins.has(origin) || /^http:\/\/localhost(:\d+)?$/.test(origin))) {
+    if (
+      origin &&
+      (allowedOrigins.has(origin) ||
+        /^http:\/\/localhost(:\d+)?$/.test(origin) ||
+        /^https:\/\/[a-z0-9-]+\.(?:a\.)?run\.app$/i.test(origin))
+    ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -314,7 +353,10 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    });
   });
 
   app.post('/api/grade-answers', async (req: Request, res: Response) => {
@@ -361,7 +403,12 @@ async function startServer() {
         const questionId = sanitizeText(item.questionId, 64);
         const examMode = sanitizeExamMode(item.examMode);
         const germanWord = sanitizeText(item.germanWord, 200);
-        const expectedBengali = sanitizeText(item.expectedBengali, 300);
+        const rawExpectedBengali = sanitizeText(item.expectedBengali, 300);
+        const expectedBengali =
+          rawExpectedBengali ||
+          (examMode === 'TRANSLATION_DE_TO_BN'
+            ? '(Derive standard Bengali meaning from germanWord)'
+            : '');
         const partOfSpeech = sanitizeText(item.partOfSpeech, 40);
         const exampleGerman = sanitizeText(item.exampleGerman, 300);
         const exampleBengali = sanitizeText(item.exampleBengali, 300);
